@@ -138,6 +138,18 @@ CIV_MIN_SIZE = 4
 CIV_MIN_AGE = 28
 CIV_NEED_ARTIFACT = True
 
+# Наследственная культура
+CULTURE_INHERIT_NOISE = 0.08
+CULTURE_TRIBE_WEIGHT = 0.28
+CULTURE_ABSORB = 0.10
+CULTURE_JOIN_ABSORB = 0.32
+CULTURE_RELIC_TTL = 90
+CULTURE_RELIC_RADIUS = 9.0
+CULTURE_RELIC_ABSORB = 0.14
+CULTURE_LANDMARK_LIMIT = 6
+CULTURE_MEME_LIMIT = 5
+CULTURE_LANDMARK_PULL = 0.09
+
 # ---------------------------------------------------------------------------
 # Эмоции → физика
 # ---------------------------------------------------------------------------
