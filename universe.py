@@ -16,10 +16,10 @@ import numpy as np
 
 import config
 from agents import Agent, Artifact, Behavior, Carcass, DeathRecord, Spring, spawn_agent, try_reproduce
-from emotions import EmotionField, apply_emotions_to_physics, explosion_kicks, maybe_spawn_temp_law
+from emotions import EmotionField, apply_emotions_to_physics, average_fields, explosion_kicks, maybe_spawn_temp_law, weather_divergence
 from events import EmergentDetector, EventLog
 from physics import Integrator, Particle, PhysicsState, local_overload
-from x_data import XDataSource, make_x_source
+from x_data import XDataSource, fetch_weather_pack, make_x_source
 
 
 def _sid(prefix: str) -> str:
@@ -723,6 +723,10 @@ class Bubble:
             "collapsed": self.collapsed,
             "generation_max": max((a.generation for a in alive), default=0),
             "min_energy": float(min((a.energy for a in alive), default=0.0)),
+            "weather": self.field.dominant(),
+            "weather_i": self.field.intensity,
+            "weather_label": self.field.source_label,
+            "weather_divine": self.field.divine,
             "carcasses": len(self.carcasses),
             "carcass_energy": float(sum(c.energy for c in self.carcasses)),
             "death_causes": dict(self.death_causes),
@@ -785,6 +789,7 @@ class Multiverse:
         self.log = EventLog()
         self.detector = EmergentDetector()
         self.last_field = EmotionField()
+        self.last_pack: Dict[int, EmotionField] = {}
         self.real_x = bool(real_x)
         channel = type(self.x_source).__name__
         self.log.add(
@@ -848,31 +853,87 @@ class Multiverse:
             self.step()
 
     def _ingest_x(self, initial: bool = False) -> None:
-        field = self.x_source.fetch(self.tick)
-        self.last_field = field
+        pack = fetch_weather_pack(self.x_source, self.tick)
+        if not config.LOCAL_X_WEATHER:
+            # Один фон на всех — прежний режим.
+            shared = pack.get(0) or EmotionField()
+            pack = {i: EmotionField.from_dict(shared.to_dict()) for i in range(config.NUM_BUBBLES)}
+        self.last_pack = pack
+        fields = [pack[i] for i in range(config.NUM_BUBBLES) if i in pack]
+        self.last_field = average_fields(fields, label="ensemble" if config.LOCAL_X_WEATHER else fields[0].source_label)
         label = "старт" if initial else "обновление X"
-        self.log.add(
-            self.tick,
-            "x",
-            f"{label}: {field.source_label} | "
-            f"доминанта {config.EMOTION_RU[field.dominant()]} "
-            f"I={field.intensity:.2f} | тренды: {', '.join(field.trending[:3])}",
-        )
-        for bubble in self.bubbles:
-            # Лёгкая индивидуальная модуляция, чтобы пузыри не были синхронны один в один.
-            local = EmotionField.from_dict(field.to_dict())
-            jitter = self.rng.normal(0.0, 0.04, size=5)
-            raw = local.as_dict()
-            for i, name in enumerate(config.EMOTIONS):
-                raw[name] = max(0.01, raw[name] + float(jitter[i]))
-            total = sum(raw.values())
-            for name in config.EMOTIONS:
-                setattr(local, name, raw[name] / total)
-            bubble.ingest_field(local, self.tick, self.rng, self.log)
+        if config.LOCAL_X_WEATHER:
+            mosaic = ", ".join(
+                f"{b.name}={config.EMOTION_RU[pack[b.bubble_id].dominant()]}:{pack[b.bubble_id].intensity:.2f}"
+                for b in self.bubbles if b.bubble_id in pack
+            )
+            self.log.add(
+                self.tick,
+                "x",
+                f"{label}: локальные ленты | разброс={weather_divergence(fields):.2f} | {mosaic}",
+            )
+        else:
+            field = self.last_field
+            self.log.add(
+                self.tick,
+                "x",
+                f"{label}: {field.source_label} | "
+                f"доминанта {config.EMOTION_RU[field.dominant()]} "
+                f"I={field.intensity:.2f} | тренды: {', '.join(field.trending[:3])}",
+            )
 
+        for bubble in self.bubbles:
+            local = pack.get(bubble.bubble_id)
+            if local is None:
+                continue
+            bubble.ingest_field(local, self.tick, self.rng, self.log)
+            if config.LOCAL_X_WEATHER and local.is_burst() and self.rng.random() < 0.32:
+                if local.dominant() == "anger":
+                    bubble.physics.g *= 1.12
+                    note = "локальный скачок G"
+                elif local.dominant() == "joy":
+                    bubble.physics.radius = min(config.MAX_RADIUS, bubble.physics.radius * 1.06)
+                    note = "локальный скачок радиуса"
+                elif local.dominant() == "fear":
+                    bubble.physics.dark_energy += 0.08
+                    note = "локальный всплеск тёмной энергии"
+                else:
+                    bubble.physics.c *= 1.08
+                    note = "локальный скачок c"
+                self.log.add(self.tick, "constant", note, bubble.name)
+
+        self._maybe_storm_tunnels(pack)
+
+    def _maybe_storm_tunnels(self, pack: Dict[int, EmotionField]) -> None:
+        """Туннель: сильный локальный всплеск, при локальных лентах — ещё и градиент погоды."""
+        if config.LOCAL_X_WEATHER:
+            best = None
+            best_score = 0.0
+            ids = [b.bubble_id for b in self.bubbles if not b.collapsed]
+            for i, a in enumerate(ids):
+                for b in ids[i + 1 :]:
+                    fa, fb = pack.get(a), pack.get(b)
+                    if fa is None or fb is None:
+                        continue
+                    if max(fa.intensity, fb.intensity) < config.WORMHOLE_MIN_INTENSITY:
+                        continue
+                    score = fa.intensity * fb.intensity * (0.35 + fa.distance(fb))
+                    if score > best_score:
+                        best_score = score
+                        best = (a, b, fa, fb)
+            if best is None:
+                return
+            a, b, fa, fb = best
+            reason = (
+                f"градиент {self.bubbles[a].name}:{config.EMOTION_RU[fa.dominant()]} "
+                f"⇄ {self.bubbles[b].name}:{config.EMOTION_RU[fb.dominant()]}"
+            )
+            self.maybe_open_wormhole(max(fa.intensity, fb.intensity), reason=reason, a=a, b=b)
+            return
+
+        field = self.last_field
         if field.intensity >= config.WORMHOLE_MIN_INTENSITY:
             self.maybe_open_wormhole(field.intensity, reason="эмоциональный сверхвсплеск")
-
         if field.is_burst() and self.rng.random() < 0.45:
             target = self.bubbles[int(self.rng.integers(0, len(self.bubbles)))]
             if field.dominant() == "anger":
@@ -981,6 +1042,14 @@ class Multiverse:
             "real_x": getattr(self, "real_x", False),
             "x_channel": getattr(self.x_source, "last_channel", type(self.x_source).__name__),
             "x_history": list(getattr(self.x_source, "history", [])),
+            "local_weather": bool(config.LOCAL_X_WEATHER),
+            "weather_divergence": weather_divergence(
+                [b.field for b in self.bubbles]
+            ),
+            "weather_mosaic": {
+                b.name: {"dom": b.field.dominant(), "I": b.field.intensity}
+                for b in self.bubbles
+            },
         }
 
     def to_dict(self) -> dict:
@@ -994,6 +1063,7 @@ class Multiverse:
             "log": self.log.to_dict(),
             "detector": self.detector.to_dict(),
             "last_field": self.last_field.to_dict(),
+            "last_pack": {str(k): v.to_dict() for k, v in getattr(self, "last_pack", {}).items()},
             "real_x": getattr(self, "real_x", False),
         }
 
@@ -1012,4 +1082,7 @@ class Multiverse:
         mv.log = EventLog.from_dict(data.get("log", {}))
         mv.detector = EmergentDetector.from_dict(data.get("detector", {}))
         mv.last_field = EmotionField.from_dict(data.get("last_field", {}))
+        mv.last_pack = {
+            int(k): EmotionField.from_dict(v) for k, v in data.get("last_pack", {}).items()
+        }
         return mv

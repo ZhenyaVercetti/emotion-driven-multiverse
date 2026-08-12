@@ -139,6 +139,8 @@ class EmergentDetector:
         found.extend(self._goal_extinction(multiverse))
         found.extend(self._scavenger_ring(multiverse))
         found.extend(self._selection_lock(multiverse))
+        found.extend(self._weather_mosaic(multiverse))
+        found.extend(self._weather_strategy_lock(multiverse))
         return found
 
     def _remember(self, name: str, tick: int, detail: str) -> Optional[PhenomenonRecord]:
@@ -172,10 +174,20 @@ class EmergentDetector:
         for goal, items in by_goal.items():
             if len(items) >= 2 and not mv.active_wormholes():
                 names = ", ".join(i[0] for i in items)
+                named = {i[0]: None for i in items}
+                for bubble in mv.bubbles:
+                    if bubble.name in named:
+                        named[bubble.name] = bubble.field.dominant()
+                weathers = [w for w in named.values() if w]
+                extra = ""
+                if config.LOCAL_X_WEATHER and len(set(weathers)) > 1:
+                    extra = " при РАЗНОЙ локальной погоде " + ", ".join(
+                        f"{name}={config.EMOTION_RU[dom]}" for name, dom in named.items() if dom
+                    )
                 rec = self._remember(
                     f"parallel:{goal}",
                     mv.tick,
-                    f"Изолированные пузыри {names} независимо сошлись к цели «{config.GOAL_RU[goal]}»",
+                    f"Изолированные пузыри {names} независимо сошлись к цели «{config.GOAL_RU[goal]}»{extra}",
                 )
                 if rec:
                     out.append(rec)
@@ -536,6 +548,52 @@ class EmergentDetector:
                     mv.tick,
                     f"{bubble.name}: после {bubble.deaths} смертей выжили только "
                     f"носители цели «{config.GOAL_RU[goal]}» ({len(alive)} агентов)",
+                )
+                if rec:
+                    out.append(rec)
+        return out
+
+    def _weather_mosaic(self, mv) -> List[PhenomenonRecord]:
+        if not config.LOCAL_X_WEATHER:
+            return []
+        fields = [b.field for b in mv.bubbles if not b.collapsed]
+        dominants = {f.dominant() for f in fields}
+        if len(dominants) >= 4:
+            rec = self._remember(
+                "mosaic",
+                mv.tick,
+                "Локальные ленты разошлись: одновременно "
+                + ", ".join(config.EMOTION_RU[d] for d in sorted(dominants)),
+            )
+            return [rec] if rec else []
+        return []
+
+    def _weather_strategy_lock(self, mv) -> List[PhenomenonRecord]:
+        """Цель пузыря совпала с его лентой — отбор под локальную погоду."""
+        if not config.LOCAL_X_WEATHER:
+            return []
+        mapping = {
+            "fear": "survival",
+            "anger": "dominance",
+            "joy": "creativity",
+            "surprise": "exploration",
+            "disgust": "survival",
+        }
+        out = []
+        for bubble in mv.bubbles:
+            alive = bubble.alive_agents()
+            if len(alive) < 3:
+                continue
+            expected = mapping.get(bubble.field.dominant())
+            if not expected:
+                continue
+            share = sum(1 for a in alive if a.goal == expected) / len(alive)
+            if share >= 0.7:
+                rec = self._remember(
+                    f"climate:{bubble.bubble_id}:{expected}",
+                    mv.tick,
+                    f"{bubble.name}: локальная погода «{config.EMOTION_RU[bubble.field.dominant()]}» "
+                    f"удержала цель «{config.GOAL_RU[expected]}» ({share:.0%})",
                 )
                 if rec:
                     out.append(rec)

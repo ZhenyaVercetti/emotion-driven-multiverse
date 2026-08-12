@@ -116,25 +116,40 @@ def run_acceptance_test(mv: Multiverse) -> int:
     from x_data import RealXDataSource
 
     live = isinstance(mv.x_source, RealXDataSource)
-    n = 90 if live else config.DEFAULT_TEST_TICKS
+    local = bool(config.LOCAL_X_WEATHER)
+    if live and local:
+        n = 105
+    elif live:
+        n = 90
+    else:
+        n = config.DEFAULT_TEST_TICKS
     print("=" * 88)
     mode = "ЖИВОЙ X" if live else "mock X"
-    print(f"ПРИЁМОЧНЫЙ ПРОГОН  ·  {n} космических часов  ·  дефицит энергии  ·  {mode} / 15 тиков")
+    weather = "локальные ленты" if local else "глобальная погода"
+    print(f"ПРИЁМОЧНЫЙ ПРОГОН  ·  {n} ч  ·  {mode}  ·  {weather} / 15 тиков")
     print("=" * 88)
     print_console_dashboard(mv)
     render_dashboard(mv, path=os.path.join(config.DASHBOARD_DIR, "test_t0000_start.png"))
 
-    checkpoints = {15, 30, 45, 60, 75, 90, n} if live else {15, 30, 45, 60, 75, 90, 105, n}
+    checkpoints = {15, 30, 45, 60, 75, 90, 105, n}
     for i in range(1, n + 1):
         mv.step()
         sm = mv.summary()
         field = mv.last_field
+        mosaic = ""
+        if sm.get("local_weather"):
+            bits = [
+                f"{st['name'][:3]}={config.EMOTION_RU.get(st.get('weather'), '?')[:3]}"
+                for st in sm["bubbles"]
+            ]
+            mosaic = "  " + ",".join(bits) + f"  Δ={sm.get('weather_divergence', 0):.2f}"
         print(
             f"t={mv.tick:03d}  alive={sm['alive']:02d}  birth={sm['births']:02d}  "
             f"death={sm['deaths']:02d}  Ē={sm['avg_energy']:5.1f}  "
             f"tribes={sm['tribes']}  civs={sm['civs']}  "
             f"WH={sm['wormholes']}  phen={sm['phenomena']}  "
             f"X={config.EMOTION_RU[field.dominant()]}:{field.intensity:.2f}"
+            f"{mosaic}"
         )
         if i in checkpoints:
             path = render_dashboard(
@@ -153,7 +168,10 @@ def run_acceptance_test(mv: Multiverse) -> int:
     print(f"финальный дашборд: {final}")
     print(f"финальное состояние: {state}")
     print(f"ключевые моменты: {config.EVENTS_DIR}/")
-    if live:
+    if live and config.LOCAL_X_WEATHER:
+        path = _write_local_weather_report(mv)
+        print(f"отчёт локальных лент: {path}")
+    elif live:
         path = _write_real_x_report(mv)
         print(f"отчёт живого X: {path}")
     else:
@@ -161,6 +179,69 @@ def run_acceptance_test(mv: Multiverse) -> int:
         print(f"снимок дефицита: {energy_state}")
         _write_test_report(mv)
     return 0
+
+
+def _write_local_weather_report(mv: Multiverse) -> str:
+    os.makedirs(config.SNAPSHOTS_DIR, exist_ok=True)
+    sm = mv.summary()
+    hist = sm.get("x_history") or getattr(mv.x_source, "history", [])
+    lines = [
+        "ОТЧЁТ ПРОГОНА: ЛОКАЛЬНЫЕ ЭМОЦИОНАЛЬНЫЕ ЛЕНТЫ",
+        f"тики: {mv.tick}",
+        f"seed: {mv.seed}",
+        f"LOCAL_X_WEATHER={config.LOCAL_X_WEATHER}",
+        f"канал: {sm.get('x_channel')}",
+        f"живых: {sm['alive']}  рождений: {sm['births']}  смертей: {sm['deaths']}",
+        f"Ē={sm.get('avg_energy', 0):.1f}  племён={sm['tribes']}  цив={sm['civs']}  "
+        f"феноменов={sm['phenomena']}  коллапсов={sm['collapsed']}",
+        f"финальный разброс погоды: {sm.get('weather_divergence', 0):.3f}",
+        "",
+        "КАДРЫ ЛОКАЛЬНЫХ ЛЕНТ",
+    ]
+    for item in hist:
+        lines.append(f"  t={item.get('tick', 0):04d}  канал={item.get('channel')}")
+        bubbles = item.get("bubbles") or {}
+        for bid in sorted(bubbles, key=lambda x: int(x)):
+            b = bubbles[bid]
+            emo = b.get("emotions") or {}
+            parts = " ".join(f"{k[:3]}={emo.get(k, 0):.2f}" for k in config.EMOTIONS)
+            lines.append(
+                f"    {b.get('name'):<12} линза={b.get('lens'):<9} "
+                f"дом={config.EMOTION_RU.get(b.get('dominant'), b.get('dominant')):<12} "
+                f"I={b.get('intensity', 0):.2f}  {parts}  divine={b.get('divine')}  мемы={b.get('memes')}"
+            )
+    lines.append("")
+    lines.append("СТРАТЕГИИ НА ФИНИШЕ")
+    for st in sm["bubbles"]:
+        goals = st.get("goals") or {}
+        gtxt = " ".join(f"{config.GOAL_RU[g]}={goals.get(g, 0)}" for g in config.GOALS)
+        lines.append(
+            f"  {st['name']}: погода={config.EMOTION_RU.get(st.get('weather'), '?')} "
+            f"I={st.get('weather_i', 0):.2f}  живых={st['alive']} цив={st['civs']}  {gtxt}"
+        )
+    lines.append("")
+    lines.append("EMERGENT / PARALLEL / MOSAIC")
+    if mv.detector.seen:
+        for rec in mv.detector.seen.values():
+            lines.append(f"  ✦ t={rec.first_tick:04d} {rec.name}: {rec.detail}")
+    else:
+        lines.append("  (нет)")
+    parallels = [r for r in mv.detector.seen.values() if r.name.startswith("parallel:")]
+    lines.append("")
+    lines.append(f"параллельных схождений: {len(parallels)}")
+    lines.append("")
+    lines.append("ВЛИЯНИЕ (x / emotion / wormhole / divine / law)")
+    for ev in mv.log.events:
+        if ev.kind in {"x", "wormhole", "divine", "civilization", "shatter", "phenomenon", "constant"}:
+            lines.append(ev.render())
+    lines.append("")
+    lines.append("ПОЛНЫЙ ЛОГ")
+    for ev in mv.log.events:
+        lines.append(ev.render())
+    path = os.path.join(config.SNAPSHOTS_DIR, "local_weather_report.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
 
 
 def _write_real_x_report(mv: Multiverse) -> str:
