@@ -141,6 +141,7 @@ class EmergentDetector:
         found.extend(self._selection_lock(multiverse))
         found.extend(self._weather_mosaic(multiverse))
         found.extend(self._weather_strategy_lock(multiverse))
+        found.extend(self._culture_lineage(multiverse))
         return found
 
     def _remember(self, name: str, tick: int, detail: str) -> Optional[PhenomenonRecord]:
@@ -594,6 +595,34 @@ class EmergentDetector:
                     mv.tick,
                     f"{bubble.name}: локальная погода «{config.EMOTION_RU[bubble.field.dominant()]}» "
                     f"удержала цель «{config.GOAL_RU[expected]}» ({share:.0%})",
+                )
+                if rec:
+                    out.append(rec)
+        return out
+
+    def _culture_lineage(self, mv) -> List[PhenomenonRecord]:
+        out = []
+        for bubble in mv.bubbles:
+            heirs = [
+                a for a in bubble.alive_agents()
+                if a.culture.generation >= 1 or (a.culture.origin_tribe and not a.tribe_id)
+            ]
+            if len(heirs) >= 2 and bubble.relics:
+                rec = self._remember(
+                    f"lineage:{bubble.bubble_id}",
+                    mv.tick,
+                    f"{bubble.name}: культура живёт после распада — "
+                    f"{len(heirs)} носителей и {len(bubble.relics)} реликвий",
+                )
+                if rec:
+                    out.append(rec)
+            kids = [a for a in bubble.alive_agents() if a.culture.generation >= 1]
+            if kids:
+                rec = self._remember(
+                    f"heritage:{bubble.bubble_id}",
+                    mv.tick,
+                    f"{bubble.name}: {len(kids)} агентов несут унаследованную культуру "
+                    f"(макс. поколение {max(a.culture.generation for a in kids)})",
                 )
                 if rec:
                     out.append(rec)

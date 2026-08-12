@@ -6,6 +6,7 @@
   python main.py --test       прогон 80 тиков + дашборды (критерий ТЗ §7)
   python main.py --ticks 50   пакетный прогон на N тиков
   python main.py --load FILE  продолжить сохранённое состояние
+  python main.py --interactive [--real-x]   карта Pygame
 """
 
 from __future__ import annotations
@@ -60,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--real-x", action="store_true", help="живой X: xAI x_search или кэш Grok-инструментов")
     p.add_argument("--probe-x", action="store_true", help="только проверить каналы X, без симуляции")
     p.add_argument("--headless", action="store_true", help="не открывать окна matplotlib")
+    p.add_argument("--interactive", action="store_true", help="интерактивная карта Pygame")
+    p.add_argument("--interactive-smoke", action="store_true", help="короткий pygame-тест без окна")
     return p
 
 
@@ -81,6 +84,11 @@ def main(argv: list | None = None) -> int:
     else:
         mv = Multiverse(seed=args.seed, real_x=args.real_x)
 
+    if args.interactive or args.interactive_smoke:
+        from interactive import run_interactive
+
+        frames = 45 if args.interactive_smoke else 0
+        return run_interactive(mv, headless=args.interactive_smoke or args.headless, frames=frames)
     if args.test:
         return run_acceptance_test(mv)
     if args.ticks is not None:

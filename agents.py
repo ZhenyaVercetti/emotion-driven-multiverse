@@ -20,6 +20,7 @@ from typing import Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
 import config
+from culture import Culture, blend_cultures, seed_culture
 from physics import PhysicsState, ambient_energy
 
 
@@ -84,16 +85,19 @@ class Agent:
     origin_bubble: int = 0
     last_harm: Optional[str] = None
     death_reason: Optional[str] = None
+    culture: Culture = field(default_factory=Culture)
 
     def remember(self, tick: int, kind: str, text: str) -> None:
         self.memory.append(MemoryEvent(tick, kind, text))
 
     def feel(self, field: Dict[str, float]) -> Dict[str, float]:
-        """Субъективное восприятие поля = поле * геном."""
-        return {
-            name: float(field.get(name, 0.0) * (0.35 + 1.30 * self.genome.get(name, 0.2)))
-            for name in config.EMOTIONS
-        }
+        """Субъективное восприятие = поле * геном * культурный уклон."""
+        felt = {}
+        for name in config.EMOTIONS:
+            gene = 0.35 + 1.30 * self.genome.get(name, 0.2)
+            tilt = 1.0 + self.culture.emotion_bias.get(name, 0.0)
+            felt[name] = float(field.get(name, 0.0) * gene * tilt)
+        return felt
 
     def dominant_emotion(self) -> str:
         return max(self.genome, key=self.genome.get) if self.genome else "joy"
@@ -113,6 +117,8 @@ class Agent:
         self.infected_meme = meme_name
         self.meme_ttl = config.MEME_TTL
         self.goal = new_goal
+        self.culture.add_meme(meme_name, 0.45)
+        self.culture.nudge_goal(new_goal, 0.10)
         self.remember(tick, "meme", f"заражён мемом «{meme_name}»: {old} → {new_goal}")
         return old != new_goal
 
@@ -172,6 +178,7 @@ class Agent:
             "origin_bubble": self.origin_bubble,
             "last_harm": self.last_harm,
             "death_reason": self.death_reason,
+            "culture": self.culture.to_dict(),
         }
 
     @classmethod
@@ -207,6 +214,7 @@ class Agent:
             origin_bubble=data.get("origin_bubble", data["bubble_id"]),
             last_harm=data.get("last_harm"),
             death_reason=data.get("death_reason"),
+            culture=Culture.from_dict(data.get("culture")),
         )
 
 
@@ -362,6 +370,14 @@ class Behavior:
             ax, ay = _steer_dominance(agent, others, ax, ay)
         elif effective == "creativity":
             ax, ay = _steer_creativity(agent, others, artifacts, ax, ay)
+
+        # Культурные места тянут мягко — «мы здесь уже были».
+        for lm in agent.culture.landmarks:
+            dx, dy = lm.x - agent.x, lm.y - agent.y
+            dist = math.hypot(dx, dy) + 1e-6
+            if dist < 22:
+                ax += (dx / dist) * config.CULTURE_LANDMARK_PULL
+                ay += (dy / dist) * config.CULTURE_LANDMARK_PULL
 
         # --- субъективные эмоции как силы ---
         # Радость разгоняет наружу, страх тянет к центру, гнев трясёт,
@@ -573,6 +589,7 @@ def spawn_agent(
     chosen_goal = goal or str(rng.choice(config.GOALS))
     if energy is None:
         energy = float(rng.uniform(config.AGENT_START_ENERGY_MIN, config.AGENT_START_ENERGY_MAX))
+    gnm = genome or random_genome(rng)
     agent = Agent(
         agent_id=_new_id("A"),
         bubble_id=bubble_id,
@@ -580,12 +597,13 @@ def spawn_agent(
         y=math.sin(ang) * rad,
         vx=float(rng.normal(0.0, 0.12)),
         vy=float(rng.normal(0.0, 0.12)),
-        genome=genome or random_genome(rng),
+        genome=gnm,
         goal=chosen_goal,
         generation=generation,
         parent_ids=parents,
         energy=energy,
         origin_bubble=bubble_id,
+        culture=seed_culture(chosen_goal, gnm),
     )
     return agent
 
@@ -612,7 +630,21 @@ def try_reproduce(
     child_genome = blend_genomes(a.genome, b.genome, rng)
     # Цель ребёнка — чаще как у более энергичного родителя, иногда мутация.
     parent_goal = a.goal if a.energy >= b.energy else b.goal
-    child_goal = parent_goal if rng.random() > 0.18 else str(rng.choice(config.GOALS))
+    tribe_culture = None
+    if a.culture.origin_tribe and a.culture.origin_tribe == b.culture.origin_tribe:
+        tribe_culture = Culture(
+            memes={**a.culture.memes, **b.culture.memes},
+            goal_bias=a.culture.goal_bias,
+            emotion_bias=a.culture.emotion_bias,
+            origin_tribe=a.culture.origin_tribe,
+            tribe_name=a.culture.tribe_name,
+        )
+    inherited = blend_cultures([a.culture, b.culture], rng, tribe=tribe_culture)
+    if rng.random() < 0.40:
+        child_goal = inherited.preferred_goal()
+    else:
+        child_goal = parent_goal if rng.random() > 0.18 else str(rng.choice(config.GOALS))
+    inherited.nudge_goal(child_goal, 0.08)
     child = Agent(
         agent_id=_new_id("C"),
         bubble_id=bubble_id,
@@ -626,6 +658,7 @@ def try_reproduce(
         generation=max(a.generation, b.generation) + 1,
         parent_ids=(a.agent_id, b.agent_id),
         origin_bubble=bubble_id,
+        culture=inherited,
     )
     a.energy -= config.REPRODUCE_COST
     b.energy -= config.REPRODUCE_COST
@@ -633,5 +666,9 @@ def try_reproduce(
     b.last_repro_tick = tick
     a.remember(tick, "birth", f"потомок {child.agent_id}")
     b.remember(tick, "birth", f"потомок {child.agent_id}")
-    child.remember(tick, "born", f"родители {a.agent_id}+{b.agent_id}")
+    child.remember(
+        tick,
+        "culture",
+        f"унаследовал {inherited.summary()} от {a.agent_id}+{b.agent_id}",
+    )
     return child

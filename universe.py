@@ -16,6 +16,7 @@ import numpy as np
 
 import config
 from agents import Agent, Artifact, Behavior, Carcass, DeathRecord, Spring, spawn_agent, try_reproduce
+from culture import Culture, Relic, gather_tribe_culture
 from emotions import EmotionField, apply_emotions_to_physics, average_fields, explosion_kicks, maybe_spawn_temp_law, weather_divergence
 from events import EmergentDetector, EventLog
 from physics import Integrator, Particle, PhysicsState, local_overload
@@ -83,6 +84,7 @@ class Tribe:
     age: int = 0
     is_civilization: bool = False
     name: str = ""
+    culture: Culture = field(default_factory=Culture)
 
     def to_dict(self) -> dict:
         return {
@@ -92,11 +94,14 @@ class Tribe:
             "age": self.age,
             "is_civilization": self.is_civilization,
             "name": self.name,
+            "culture": self.culture.to_dict(),
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Tribe":
-        return cls(**data)
+        payload = dict(data)
+        payload["culture"] = Culture.from_dict(payload.get("culture"))
+        return cls(**payload)
 
 
 class SocialGraph:
@@ -108,6 +113,7 @@ class SocialGraph:
     def __init__(self) -> None:
         self.bonds: Dict[Tuple[str, str], int] = {}
         self.known: Dict[str, Tribe] = {}
+        self.shed_relics: List[Relic] = []
 
     def observe(
         self,
@@ -159,6 +165,7 @@ class SocialGraph:
             components.append(comp)
 
         live_ids = {a.agent_id for a in alive}
+        previous_tribe = {a.agent_id: a.tribe_id for a in alive}
         # Снимаем метки, затем навешиваем заново.
         for agent in alive:
             agent.tribe_id = None
@@ -181,15 +188,29 @@ class SocialGraph:
                     born_tick=tick,
                     name=_tribe_name(len(self.known) + 1),
                 )
-                notes.append(f"собралось племя {matched.name} ({len(comp)} агентов)")
+                members = [a for a in alive if a.agent_id in comp]
+                matched.culture = gather_tribe_culture(members, matched.tribe_id, matched.name)
+                notes.append(
+                    f"собралось племя {matched.name} ({len(comp)} агентов, "
+                    f"культура: {matched.culture.summary()})"
+                )
             else:
                 matched.member_ids = list(comp)
                 matched.age += 1
+                members = [a for a in alive if a.agent_id in comp]
+                matched.culture = gather_tribe_culture(members, matched.tribe_id, matched.name, matched.culture)
             still[matched.tribe_id] = matched
             for aid in comp:
                 for agent in alive:
                     if agent.agent_id == aid:
+                        joining = previous_tribe.get(agent.agent_id) != matched.tribe_id
                         agent.tribe_id = matched.tribe_id
+                        if joining:
+                            agent.culture.absorb(matched.culture, config.CULTURE_JOIN_ABSORB)
+                            agent.culture.origin_tribe = matched.tribe_id
+                            agent.culture.tribe_name = matched.name
+                        else:
+                            agent.culture.absorb(matched.culture, config.CULTURE_ABSORB)
 
             has_art = bool(artifacts)
             if (
@@ -216,6 +237,27 @@ class SocialGraph:
                 )
             else:
                 notes.append(f"{kind} {tribe.name} {verb} (члены разошлись)")
+            xs = []
+            ys = []
+            for agent in agents:
+                if agent.agent_id in tribe.member_ids:
+                    xs.append(agent.x)
+                    ys.append(agent.y)
+            cx = sum(xs) / len(xs) if xs else 0.0
+            cy = sum(ys) / len(ys) if ys else 0.0
+            relic = Relic(
+                relic_id=_sid("L"),
+                x=cx,
+                y=cy,
+                culture=tribe.culture.fade(0.7),
+                created_tick=tick,
+                name=tribe.name,
+            )
+            self.shed_relics.append(relic)
+            notes.append(
+                f"культура «{tribe.name}» осела в реликвии {relic.relic_id} "
+                f"({relic.culture.summary()})"
+            )
 
         self.known = still
         # Чистим мёртвые связи.
@@ -272,6 +314,7 @@ class Bubble:
         self.artifacts: List[Artifact] = []
         self.carcasses: List[Carcass] = []
         self.springs: List[Spring] = []
+        self.relics: List[Relic] = []
         self.social = SocialGraph()
         self.field = EmotionField()
         self.collapsed = False
@@ -411,6 +454,13 @@ class Bubble:
                             f"(поколение {child.generation}, цель {config.GOAL_RU[child.goal]})",
                             self.name,
                         )
+                        log.add(
+                            tick,
+                            "culture",
+                            f"{child.agent_id} унаследовал {child.culture.summary()} "
+                            f"(ген.культуры {child.culture.generation})",
+                            self.name,
+                        )
         self.agents.extend(newborns)
 
         # --- творчество ---
@@ -440,6 +490,9 @@ class Bubble:
             agent.energy = leftover
             agent.remember(tick, "artifact", f"создал {art.kind} {art.artifact_id}")
             log.add(tick, "artifact", f"{agent.agent_id} создал артефакт {art.kind} (−{config.ARTIFACT_COST:.0f}E)", self.name)
+            agent.culture.remember_place(art.x, art.y, art.kind, art.artifact_id, tick)
+            if agent.tribe_id and agent.tribe_id in self.social.known:
+                self.social.known[agent.tribe_id].culture.remember_place(art.x, art.y, art.kind, art.artifact_id, tick)
             if art.kind == "well":
                 self.physics.entropy = max(0.0, self.physics.entropy - 0.015 * art.power)
 
@@ -471,12 +524,18 @@ class Bubble:
         for note in self.social.observe(self.agents, tick, self.artifacts, just_dead):
             if "стало цивилизацией" in note:
                 kind = "civilization"
+            elif "осела в реликвии" in note:
+                kind = "culture"
             elif "распал" in note:
                 kind = "shatter"
             else:
                 kind = "tribe"
             emergent = kind in {"civilization", "shatter"} and "гибели" in note or kind == "civilization"
             log.add(tick, kind, note, self.name, emergent=bool(emergent))
+        for relic in self.social.shed_relics:
+            self.relics.append(relic)
+        self.social.shed_relics = []
+        self._tick_relics()
 
         if not self.alive_agents() and not self.collapsed:
             self.collapsed = True
@@ -637,6 +696,18 @@ class Bubble:
             if kin >= 2:
                 agent.energy = min(config.AGENT_MAX_ENERGY, agent.energy + config.TRIBE_HUDDLE_BONUS)
 
+    def _tick_relics(self) -> None:
+        remain = []
+        for relic in self.relics:
+            relic.ttl -= 1
+            if relic.ttl <= 0:
+                continue
+            for agent in self.alive_agents():
+                if math.hypot(agent.x - relic.x, agent.y - relic.y) <= config.CULTURE_RELIC_RADIUS:
+                    agent.culture.absorb(relic.culture, config.CULTURE_RELIC_ABSORB)
+            remain.append(relic)
+        self.relics = remain
+
     def _age_carcasses(self) -> None:
         remain = []
         for body in self.carcasses:
@@ -728,6 +799,7 @@ class Bubble:
             "weather_label": self.field.source_label,
             "weather_divine": self.field.divine,
             "carcasses": len(self.carcasses),
+            "relics": len(self.relics),
             "carcass_energy": float(sum(c.energy for c in self.carcasses)),
             "death_causes": dict(self.death_causes),
         }
@@ -742,6 +814,7 @@ class Bubble:
             "particles": [p.to_dict() for p in self.particles],
             "artifacts": [a.to_dict() for a in self.artifacts],
             "carcasses": [c.to_dict() for c in self.carcasses],
+            "relics": [r.to_dict() for r in self.relics],
             "springs": [s.to_dict() for s in self.springs],
             "social": self.social.to_dict(),
             "field": self.field.to_dict(),
@@ -763,6 +836,7 @@ class Bubble:
         bubble.particles = [Particle.from_dict(p) for p in data.get("particles", [])]
         bubble.artifacts = [Artifact.from_dict(a) for a in data.get("artifacts", [])]
         bubble.carcasses = [Carcass.from_dict(c) for c in data.get("carcasses", [])]
+        bubble.relics = [Relic.from_dict(r) for r in data.get("relics", [])]
         bubble.springs = [Spring.from_dict(s) for s in data.get("springs", [])]
         if not bubble.springs:
             bubble.springs = [Spring(x=0.0, y=0.0, power=config.SPRING_POWER)]
