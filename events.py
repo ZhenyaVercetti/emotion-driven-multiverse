@@ -56,7 +56,7 @@ class EventLog:
     ) -> Event:
         event = Event(tick, kind, bubble, text, emergent)
         self.events.append(event)
-        if kind in {"civilization", "wormhole", "collapse", "phenomenon", "divine"}:
+        if kind in {"civilization", "wormhole", "collapse", "phenomenon", "divine", "shatter"}:
             self._persist_key_moment(event)
         return event
 
@@ -133,6 +133,12 @@ class EmergentDetector:
         found.extend(self._cross_bubble_echo(multiverse))
         found.extend(self._artifact_lattice(multiverse))
         found.extend(self._meme_speciation(multiverse))
+        found.extend(self._famine(multiverse))
+        found.extend(self._hunt_cull(multiverse))
+        found.extend(self._necropolis(multiverse))
+        found.extend(self._goal_extinction(multiverse))
+        found.extend(self._scavenger_ring(multiverse))
+        found.extend(self._selection_lock(multiverse))
         return found
 
     def _remember(self, name: str, tick: int, detail: str) -> Optional[PhenomenonRecord]:
@@ -415,6 +421,121 @@ class EmergentDetector:
                     mv.tick,
                     f"{bubble.name}: заражённые {memes} пространственно отделились "
                     f"от чистых (разрыв {sep:.1f})",
+                )
+                if rec:
+                    out.append(rec)
+        return out
+
+    def _famine(self, mv) -> List[PhenomenonRecord]:
+        out = []
+        for bubble in mv.bubbles:
+            recent = [
+                d for d in bubble.death_log
+                if d.reason == "истощение" and d.tick >= mv.tick - 12
+            ]
+            if len(recent) >= 3:
+                rec = self._remember(
+                    f"famine:{bubble.bubble_id}",
+                    mv.tick,
+                    f"{bubble.name}: голод снял {len(recent)} агентов за 12 часов",
+                )
+                if rec:
+                    out.append(rec)
+        return out
+
+    def _hunt_cull(self, mv) -> List[PhenomenonRecord]:
+        out = []
+        for bubble in mv.bubbles:
+            hunts = [d for d in bubble.death_log if d.reason == "охота"]
+            if len(hunts) >= 2:
+                rec = self._remember(
+                    f"cull:{bubble.bubble_id}",
+                    mv.tick,
+                    f"{bubble.name}: охота доминирующих убила уже {len(hunts)} агентов",
+                )
+                if rec:
+                    out.append(rec)
+        return out
+
+    def _necropolis(self, mv) -> List[PhenomenonRecord]:
+        out = []
+        for bubble in mv.bubbles:
+            dead_ids = {a.agent_id for a in bubble.agents if not a.alive}
+            orphans = [art for art in bubble.artifacts if art.author_id in dead_ids]
+            if len(orphans) >= 2:
+                rec = self._remember(
+                    f"necropolis:{bubble.bubble_id}",
+                    mv.tick,
+                    f"{bubble.name}: {len(orphans)} артефактов остались после смерти авторов",
+                )
+                if rec:
+                    out.append(rec)
+        return out
+
+    def _goal_extinction(self, mv) -> List[PhenomenonRecord]:
+        """Цель исчезла, потому что её носители умерли — не потому что мем всех перекрасил."""
+        out = []
+        for bubble in mv.bubbles:
+            if bubble.deaths < 3:
+                continue
+            alive = bubble.alive_agents()
+            if not alive:
+                continue
+            infected = sum(1 for a in alive if a.infected_meme)
+            if infected / len(alive) >= 0.5:
+                continue
+            live_goals = {a.goal for a in alive}
+            for goal in config.GOALS:
+                killed = sum(1 for d in bubble.death_log if d.goal == goal)
+                if killed >= 2 and goal not in live_goals:
+                    rec = self._remember(
+                        f"extinct:{bubble.bubble_id}:{goal}",
+                        mv.tick,
+                        f"{bubble.name}: отбор вычеркнул «{config.GOAL_RU[goal]}» "
+                        f"({killed} смертей с этой целью)",
+                    )
+                    if rec:
+                        out.append(rec)
+        return out
+
+    def _scavenger_ring(self, mv) -> List[PhenomenonRecord]:
+        import math
+
+        out = []
+        for bubble in mv.bubbles:
+            bodies = [c for c in bubble.carcasses if c.energy > 0.5]
+            if len(bodies) < 1:
+                continue
+            near = 0
+            for agent in bubble.alive_agents():
+                if any(math.hypot(agent.x - c.x, agent.y - c.y) < 5.5 for c in bodies):
+                    near += 1
+            if near >= 3:
+                rec = self._remember(
+                    f"scavenge:{bubble.bubble_id}",
+                    mv.tick,
+                    f"{bubble.name}: {near} живых кормятся на тушах ({len(bodies)} остатков)",
+                )
+                if rec:
+                    out.append(rec)
+        return out
+
+    def _selection_lock(self, mv) -> List[PhenomenonRecord]:
+        out = []
+        for bubble in mv.bubbles:
+            if bubble.deaths < 3:
+                continue
+            alive = bubble.alive_agents()
+            if not (2 <= len(alive) <= 6):
+                continue
+            goals = {a.goal for a in alive}
+            if len(goals) == 1:
+                goal = next(iter(goals))
+                rec = self._remember(
+                    f"selection:{bubble.bubble_id}:{goal}",
+                    mv.tick,
+                    f"{bubble.name}: после {bubble.deaths} смертей выжили только "
+                    f"носители цели «{config.GOAL_RU[goal]}» ({len(alive)} агентов)",
                 )
                 if rec:
                     out.append(rec)

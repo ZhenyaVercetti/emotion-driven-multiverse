@@ -222,9 +222,14 @@ class Integrator:
 
 
 def ambient_energy(physics: PhysicsState) -> float:
-    """Фоновый приток энергии: радость кормит, энтропия съедает."""
-    drain = physics.effective_entropy() * 0.85
-    return config.BASE_ENERGY_INCOME + physics.energy_bias - drain
+    """
+    Фон больше не кормит.
+
+    energy_bias (радость минус страх/отвращение) — скромная поправка,
+    энтропия всегда налог. В тихую погоду итог отрицательный.
+    """
+    tax = physics.effective_entropy() * config.ENTROPY_TAX
+    return config.BASE_ENERGY_INCOME + physics.energy_bias - tax
 
 
 def local_overload(ax: float, ay: float) -> float:

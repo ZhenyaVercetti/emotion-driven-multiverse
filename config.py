@@ -40,7 +40,7 @@ BUBBLE_FLAVOR = (
 # ---------------------------------------------------------------------------
 # 1 тик = 1 космический час. Данные с X обновляются каждые 15 тиков.
 TICKS_PER_X_UPDATE = 15
-DEFAULT_TEST_TICKS = 80
+DEFAULT_TEST_TICKS = 120
 
 # ---------------------------------------------------------------------------
 # Базовая 2D-физика
@@ -61,22 +61,63 @@ PAIRWISE_GRAVITY_CAP = 2.2    # ограничение силы, чтобы не
 # Агенты
 # ---------------------------------------------------------------------------
 AGENT_MASS = 1.0
-AGENT_START_ENERGY = 100.0
-AGENT_MAX_ENERGY = 220.0
-MOVE_COST = 0.18              # энергия за единицу |v|
-IDLE_COST = 0.06
-BASE_ENERGY_INCOME = 0.85
-REPRODUCE_ENERGY = 118.0
-REPRODUCE_COST = 34.0
-CHILD_ENERGY = 58.0
+AGENT_START_ENERGY_MIN = 80.0
+AGENT_START_ENERGY_MAX = 120.0
+AGENT_START_ENERGY = 100.0    # якорь / fallback для старых сейвов
+AGENT_MAX_ENERGY = 180.0
+
+# Жёсткий дефицит: фон больше не кормит. Без добычи агент тает.
+# Одиночка на открытом поле умирает за ~100–130 часов.
+# Колодец + племя — слабый плюс. Радость X смягчает, не спасает.
+BASE_METABOLISM = 0.52
+MOVE_COST = 0.26
+IDLE_COST = 0.0
+BASE_ENERGY_INCOME = 0.0
+ENTROPY_TAX = 0.80
+JOY_INCOME_SCALE = 0.85
+FEAR_TAX_SCALE = 0.26
+DISGUST_TAX_SCALE = 0.22
+
+# Одна природная скважина на пузырь: слабый, но стабильный источник.
+# Кто держит место — живёт. Кто бродит — тает.
+SPRING_SIP = 0.95
+SPRING_RADIUS = 8.5
+SPRING_POWER = 1.0
+
+ARTIFACT_SIP = 0.62
+ARTIFACT_SIP_RADIUS = 7.2
+ARTIFACT_COST = 14.0
+ARTIFACT_MIN_ENERGY = 64.0
+TRIBE_HUDDLE_BONUS = 0.36
+HUNGER_THRESHOLD = 42.0
+STARVE_THRESHOLD = 22.0
+
+HUNT_STEAL = 5.4
+HUNT_EFFICIENCY = 0.80
+HUNT_COST = 0.55
+HUNT_RANGE = 2.8
+
+CARCASS_ENERGY = 28.0
+CARCASS_TTL = 16
+CARCASS_SIP = 4.6
+CARCASS_RADIUS = 3.6
+MAX_CARCASSES_PER_BUBBLE = 18
+
+REPRODUCE_ENERGY = 94.0
+REPRODUCE_COST = 36.0
+REPRODUCE_RESERVE = 18.0
+CHILD_ENERGY = 42.0
 REPRODUCE_DISTANCE = 6.2
-MIN_REPRODUCE_AGE = 8
-MAX_AGENTS_PER_BUBBLE = 28    # защита от комбинаторного взрыва
+MIN_REPRODUCE_AGE = 12
+REPRODUCE_COOLDOWN = 16
+MAX_AGENTS_PER_BUBBLE = 28
 DEATH_ENERGY = 0.0
-CRUSH_GRAVITY = 3.4           # локальная перегрузка → смерть
+CRUSH_GRAVITY = 3.4
 MEMORY_SIZE = 10
 PERSONAL_SPACE = 2.6
 HOMOPHILY_RADIUS = 11.0
+
+DEATH_REASONS = ("истощение", "охота", "перегрузка", "разрыв пространства")
 
 GOALS = ("survival", "exploration", "dominance", "creativity")
 GOAL_RU = {
