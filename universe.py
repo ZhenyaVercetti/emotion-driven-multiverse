@@ -1,0 +1,852 @@
+"""
+Пузыри, червоточины и оркестратор мультивселенной.
+
+Один шаг времени = 1 космический час.
+Каждые 15 тиков подтягивается свежее эмоциональное поле с X.
+"""
+
+from __future__ import annotations
+
+import math
+import uuid
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+import config
+from agents import Agent, Artifact, Behavior, spawn_agent, try_reproduce
+from emotions import EmotionField, apply_emotions_to_physics, explosion_kicks, maybe_spawn_temp_law
+from events import EmergentDetector, EventLog
+from physics import Integrator, Particle, PhysicsState, local_overload
+from x_data import XDataSource, make_x_source
+
+
+def _sid(prefix: str) -> str:
+    return f"{prefix}{uuid.uuid4().hex[:6]}"
+
+
+@dataclass
+class Wormhole:
+    wormhole_id: str
+    a: int
+    b: int
+    ax: float
+    ay: float
+    bx: float
+    by: float
+    ttl: int
+    intensity: float
+    opened_tick: int
+
+    def connects(self, bubble_id: int) -> bool:
+        return bubble_id in (self.a, self.b)
+
+    def other(self, bubble_id: int) -> int:
+        if bubble_id == self.a:
+            return self.b
+        if bubble_id == self.b:
+            return self.a
+        raise ValueError(f"пузырь {bubble_id} не подключён к туннелю {self.wormhole_id}")
+
+    def mouth(self, bubble_id: int) -> Optional[Tuple[float, float]]:
+        if bubble_id == self.a:
+            return (self.ax, self.ay)
+        if bubble_id == self.b:
+            return (self.bx, self.by)
+        return None
+
+    def to_dict(self) -> dict:
+        return {
+            "wormhole_id": self.wormhole_id,
+            "a": self.a,
+            "b": self.b,
+            "ax": self.ax,
+            "ay": self.ay,
+            "bx": self.bx,
+            "by": self.by,
+            "ttl": self.ttl,
+            "intensity": self.intensity,
+            "opened_tick": self.opened_tick,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Wormhole":
+        return cls(**data)
+
+
+@dataclass
+class Tribe:
+    tribe_id: str
+    member_ids: List[str]
+    born_tick: int
+    age: int = 0
+    is_civilization: bool = False
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "tribe_id": self.tribe_id,
+            "member_ids": list(self.member_ids),
+            "born_tick": self.born_tick,
+            "age": self.age,
+            "is_civilization": self.is_civilization,
+            "name": self.name,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Tribe":
+        return cls(**data)
+
+
+class SocialGraph:
+    """
+    Детектор групп. Не управляет агентами, только замечает,
+    что они достаточно долго стоят рядом.
+    """
+
+    def __init__(self) -> None:
+        self.bonds: Dict[Tuple[str, str], int] = {}
+        self.known: Dict[str, Tribe] = {}
+
+    def observe(self, agents: Sequence[Agent], tick: int, artifacts: Sequence[Artifact]) -> List[str]:
+        notes: List[str] = []
+        alive = [a for a in agents if a.alive]
+        # Обновляем пары.
+        seen_pairs = set()
+        for i, a in enumerate(alive):
+            for b in alive[i + 1 :]:
+                dist = math.hypot(a.x - b.x, a.y - b.y)
+                key = (a.agent_id, b.agent_id) if a.agent_id < b.agent_id else (b.agent_id, a.agent_id)
+                if dist <= config.BOND_DISTANCE:
+                    self.bonds[key] = self.bonds.get(key, 0) + 1
+                    seen_pairs.add(key)
+                else:
+                    if key in self.bonds:
+                        self.bonds[key] = max(0, self.bonds[key] - 1)
+                        if self.bonds[key] == 0:
+                            del self.bonds[key]
+
+        # Компоненты связности по устойчивым связям.
+        adj: Dict[str, set] = {a.agent_id: set() for a in alive}
+        for (u, v), age in self.bonds.items():
+            if age >= config.BOND_TICKS and u in adj and v in adj:
+                adj[u].add(v)
+                adj[v].add(u)
+
+        visited = set()
+        components: List[List[str]] = []
+        for aid in adj:
+            if aid in visited:
+                continue
+            stack = [aid]
+            comp = []
+            visited.add(aid)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in adj[cur]:
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        stack.append(nxt)
+            components.append(comp)
+
+        live_ids = {a.agent_id for a in alive}
+        # Снимаем метки, затем навешиваем заново.
+        for agent in alive:
+            agent.tribe_id = None
+
+        still = {}
+        for comp in components:
+            if len(comp) < config.TRIBE_MIN_SIZE:
+                continue
+            # Пытаемся продолжить существующее племя.
+            matched = None
+            for tribe in self.known.values():
+                overlap = set(tribe.member_ids) & set(comp)
+                if len(overlap) >= 2:
+                    matched = tribe
+                    break
+            if matched is None:
+                matched = Tribe(
+                    tribe_id=_sid("T"),
+                    member_ids=list(comp),
+                    born_tick=tick,
+                    name=_tribe_name(len(self.known) + 1),
+                )
+                notes.append(f"собралось племя {matched.name} ({len(comp)} агентов)")
+            else:
+                matched.member_ids = list(comp)
+                matched.age += 1
+            still[matched.tribe_id] = matched
+            for aid in comp:
+                for agent in alive:
+                    if agent.agent_id == aid:
+                        agent.tribe_id = matched.tribe_id
+
+            has_art = bool(artifacts)
+            if (
+                not matched.is_civilization
+                and len(comp) >= config.CIV_MIN_SIZE
+                and matched.age >= config.CIV_MIN_AGE
+                and (has_art or not config.CIV_NEED_ARTIFACT)
+            ):
+                matched.is_civilization = True
+                notes.append(
+                    f"племя {matched.name} стало цивилизацией "
+                    f"(возраст {matched.age}, размер {len(comp)}, артефакты={len(artifacts)})"
+                )
+
+        self.known = still
+        # Чистим мёртвые связи.
+        self.bonds = {
+            k: v for k, v in self.bonds.items()
+            if k[0] in live_ids and k[1] in live_ids
+        }
+        return notes
+
+    def tribes(self) -> List[Tribe]:
+        return list(self.known.values())
+
+    def civilizations(self) -> List[Tribe]:
+        return [t for t in self.known.values() if t.is_civilization]
+
+    def to_dict(self) -> dict:
+        return {
+            "bonds": [{"a": k[0], "b": k[1], "age": v} for k, v in self.bonds.items()],
+            "known": [t.to_dict() for t in self.known.values()],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "SocialGraph":
+        g = cls()
+        for item in data.get("bonds", []):
+            key = (item["a"], item["b"]) if item["a"] < item["b"] else (item["b"], item["a"])
+            g.bonds[key] = item["age"]
+        for item in data.get("known", []):
+            tribe = Tribe.from_dict(item)
+            g.known[tribe.tribe_id] = tribe
+        return g
+
+
+def _tribe_name(n: int) -> str:
+    names = (
+        "Искры", "Корни", "Своды", "Зыбь", "Горн", "Тишь",
+        "Рой", "Кромка", "Жила", "Парус", "Узел", "Зов",
+    )
+    return names[(n - 1) % len(names)] + ("" if n <= len(names) else f"-{n}")
+
+
+class Bubble:
+    def __init__(self, bubble_id: int, rng: np.random.Generator):
+        self.bubble_id = bubble_id
+        self.name = config.BUBBLE_NAMES[bubble_id]
+        self.flavor = dict(config.BUBBLE_FLAVOR[bubble_id])
+        self.physics = PhysicsState(
+            g=config.BASE_G * self.flavor["g"],
+            radius=config.BASE_RADIUS * self.flavor["radius"],
+            entropy=config.BASE_ENTROPY * self.flavor["entropy"],
+        )
+        self.agents: List[Agent] = []
+        self.particles: List[Particle] = []
+        self.artifacts: List[Artifact] = []
+        self.social = SocialGraph()
+        self.field = EmotionField()
+        self.collapsed = False
+        self.deaths = 0
+        self.births = 0
+        self._seed_agents(rng)
+
+    def _seed_agents(self, rng: np.random.Generator) -> None:
+        # Ровно 5 агентов, по возможности разные цели — чтобы старт не был одноцветным.
+        goals = list(config.GOALS) + [str(rng.choice(config.GOALS))]
+        rng.shuffle(goals)
+        for i in range(config.AGENTS_PER_BUBBLE):
+            agent = spawn_agent(self.bubble_id, rng, self.physics.radius, goal=goals[i])
+            self.agents.append(agent)
+
+    def alive_agents(self) -> List[Agent]:
+        return [a for a in self.agents if a.alive]
+
+    def add_agent(self, rng: np.random.Generator, goal: Optional[str] = None) -> Optional[Agent]:
+        if len(self.alive_agents()) >= config.MAX_AGENTS_PER_BUBBLE:
+            return None
+        agent = spawn_agent(self.bubble_id, rng, self.physics.radius, goal=goal)
+        self.agents.append(agent)
+        return agent
+
+    def tick(
+        self,
+        tick: int,
+        rng: np.random.Generator,
+        wormholes: Sequence[Wormhole],
+        log: EventLog,
+    ) -> List[Tuple[Agent, Wormhole]]:
+        """Один час жизни пузыря. Возвращает агентов, упавших в туннель."""
+        transfers: List[Tuple[Agent, Wormhole]] = []
+        if self.collapsed:
+            return transfers
+
+        alive = self.alive_agents()
+        if not alive:
+            self.collapsed = True
+            log.add(tick, "collapse", "пузырь опустел — локальный коллапс", self.name)
+            return transfers
+
+        # Временные законы стареют.
+        self.physics.temp_laws = [law for law in self.physics.temp_laws if law.tick()]
+
+        # --- физика ---
+        xs = [a.x for a in alive]
+        ys = [a.y for a in alive]
+        masses = [a.mass for a in alive]
+        gax, gay = Integrator.gravity_accelerations(xs, ys, masses, self.physics.effective_g())
+
+        mouths = [m for wh in wormholes if (m := wh.mouth(self.bubble_id)) is not None]
+        kicks = explosion_kicks(len(alive), self.physics.chaos, rng)
+        c = self.physics.effective_c()
+
+        # Тёмная энергия — дополнительное ускорение к центру.
+        for i, agent in enumerate(alive):
+            ax, ay = float(gax[i]), float(gay[i])
+            bx, by = Behavior.desired_accel(
+                agent, alive, self.physics, self.field.as_dict(),
+                self.artifacts, mouths, rng,
+            )
+            ax += bx
+            ay += by
+            ax += float(kicks[i, 0])
+            ay += float(kicks[i, 1])
+            r = math.hypot(agent.x, agent.y) + 1e-6
+            ax -= (agent.x / r) * self.physics.dark_energy
+            ay -= (agent.y / r) * self.physics.dark_energy
+
+            # Лёгкое влияние артефактов на локальную стабильность: гасят хаос.
+            for art in self.artifacts:
+                d = math.hypot(art.x - agent.x, art.y - agent.y)
+                if d < 8:
+                    ax *= 1.0 - 0.15 * art.power
+                    ay *= 1.0 - 0.15 * art.power
+
+            agent.vx += ax
+            agent.vy += ay
+            agent.vx, agent.vy = Integrator.limit_speed(agent.vx, agent.vy, c)
+            agent.x += agent.vx
+            agent.y += agent.vy
+            agent.x, agent.y, agent.vx, agent.vy = Integrator.apply_boundary(
+                agent.x, agent.y, agent.vx, agent.vy, self.physics.radius
+            )
+            agent.step_metabolism(self.physics)
+            agent.mark_visit()
+
+            overload = local_overload(ax, ay)
+            if agent.energy <= config.DEATH_ENERGY or overload > config.CRUSH_GRAVITY:
+                self._kill(agent, tick, log, "перегрузка" if overload > config.CRUSH_GRAVITY else "истощение")
+
+        # Гневные разрывы пространства: шанс мгновенно потерять агента на периферии.
+        if self.physics.chaos > 0.35 and rng.random() < 0.04 * self.physics.chaos:
+            rim = [a for a in self.alive_agents() if math.hypot(a.x, a.y) > self.physics.radius * 0.8]
+            if rim:
+                victim = rim[int(rng.integers(0, len(rim)))]
+                self._kill(victim, tick, log, "разрыв пространства")
+
+        # --- размножение ---
+        current = self.alive_agents()
+        newborns: List[Agent] = []
+        if len(current) < config.MAX_AGENTS_PER_BUBBLE:
+            for i, a in enumerate(current):
+                for b in current[i + 1 :]:
+                    if len(current) + len(newborns) >= config.MAX_AGENTS_PER_BUBBLE:
+                        break
+                    child = try_reproduce(a, b, tick, rng, self.bubble_id)
+                    if child is not None:
+                        newborns.append(child)
+                        self.births += 1
+                        log.add(
+                            tick,
+                            "birth",
+                            f"{a.agent_id}+{b.agent_id} → {child.agent_id} "
+                            f"(поколение {child.generation}, цель {config.GOAL_RU[child.goal]})",
+                            self.name,
+                        )
+        self.agents.extend(newborns)
+
+        # --- творчество ---
+        for agent in self.alive_agents():
+            if agent.goal != "creativity":
+                continue
+            if agent.energy < 90 or math.hypot(agent.vx, agent.vy) > 0.35:
+                continue
+            if rng.random() > 0.08:
+                continue
+            if len(self.artifacts) >= 10:
+                continue
+            art = Artifact(
+                artifact_id=_sid("R"),
+                x=agent.x,
+                y=agent.y,
+                kind="well" if rng.random() < 0.6 else "beacon",
+                power=float(0.4 + 0.6 * rng.random()),
+                created_tick=tick,
+                author_id=agent.agent_id,
+            )
+            self.artifacts.append(art)
+            agent.artifacts_made += 1
+            agent.energy -= 12
+            agent.remember(tick, "artifact", f"создал {art.kind} {art.artifact_id}")
+            log.add(tick, "artifact", f"{agent.agent_id} создал артефакт {art.kind}", self.name)
+            # Артефакт-колодец слегка лечит энтропию.
+            if art.kind == "well":
+                self.physics.entropy = max(0.0, self.physics.entropy - 0.015 * art.power)
+
+        self.artifacts = [art for art in self.artifacts if art.ttl > 0]
+        for art in self.artifacts:
+            art.ttl -= 1
+
+        # --- частицы удивления ---
+        self._step_particles()
+
+        # --- мемы ---
+        self._spread_memes(tick, log)
+
+        # --- червоточины ---
+        for agent in list(self.alive_agents()):
+            for wh in wormholes:
+                mouth = wh.mouth(self.bubble_id)
+                if mouth is None:
+                    continue
+                mx, my = mouth
+                if math.hypot(agent.x - mx, agent.y - my) <= config.WORMHOLE_MOUTH_RADIUS:
+                    transfers.append((agent, wh))
+                    break
+
+        # --- социум ---
+        for note in self.social.observe(self.agents, tick, self.artifacts):
+            kind = "civilization" if "цивилизац" in note else "tribe"
+            log.add(tick, kind, note, self.name, emergent=(kind == "civilization"))
+
+        if not self.alive_agents() and not self.collapsed:
+            self.collapsed = True
+            log.add(tick, "collapse", "последний агент погиб — коллапс пузыря", self.name)
+
+        return transfers
+
+    def ingest_field(self, field: EmotionField, tick: int, rng: np.random.Generator, log: EventLog) -> None:
+        self.field = field
+        notes = apply_emotions_to_physics(self.physics, field, self.flavor)
+        for note in notes:
+            log.add(tick, "emotion", note, self.name)
+
+        law = maybe_spawn_temp_law(field, rng)
+        if law is not None:
+            self.physics.temp_laws.append(law)
+            log.add(tick, "law", f"временный закон «{law.name}»: {law.description}", self.name)
+
+        if field.surprise * field.intensity > 0.28 and rng.random() < 0.7:
+            self._spawn_surprise_particles(rng, tick, log)
+
+        if field.divine:
+            self._divine_event(tick, rng, log, field.divine_reason)
+
+        for meme in field.viral_memes:
+            self._seed_meme(tick, meme, rng, log)
+
+    def _spawn_surprise_particles(self, rng: np.random.Generator, tick: int, log: EventLog) -> None:
+        n = int(rng.integers(2, 6))
+        for _ in range(n):
+            if len(self.particles) >= config.MAX_PARTICLES_PER_BUBBLE:
+                break
+            ang = float(rng.uniform(0, 2 * math.pi))
+            rad = float(rng.uniform(0.1, 0.7) * self.physics.radius)
+            self.particles.append(
+                Particle(
+                    x=math.cos(ang) * rad,
+                    y=math.sin(ang) * rad,
+                    vx=float(rng.normal(0, 0.4)),
+                    vy=float(rng.normal(0, 0.4)),
+                    energy=float(rng.uniform(4, 12)),
+                    ttl=config.PARTICLE_TTL,
+                    kind="spark",
+                )
+            )
+        log.add(tick, "particle", f"удивление породило {n} новых частиц", self.name)
+
+    def _step_particles(self) -> None:
+        remain = []
+        alive = self.alive_agents()
+        for p in self.particles:
+            p.x += p.vx
+            p.y += p.vy
+            p.ttl -= 1
+            # Агент может «съесть» искру.
+            eaten = False
+            for agent in alive:
+                if math.hypot(agent.x - p.x, agent.y - p.y) < 1.8:
+                    agent.energy = min(config.AGENT_MAX_ENERGY, agent.energy + p.energy)
+                    eaten = True
+                    break
+            if not eaten and p.ttl > 0:
+                r = math.hypot(p.x, p.y)
+                if r < self.physics.radius * 1.05:
+                    remain.append(p)
+        self.particles = remain
+
+    def _seed_meme(self, tick: int, meme: dict, rng: np.random.Generator, log: EventLog) -> None:
+        alive = self.alive_agents()
+        if not alive:
+            return
+        carrier = alive[int(rng.integers(0, len(alive)))]
+        if carrier.apply_meme(meme["name"], meme["goal"], tick):
+            log.add(
+                tick,
+                "meme",
+                f"{carrier.agent_id} заражён вирусом «{meme['name']}» → {config.GOAL_RU[meme['goal']]}",
+                self.name,
+            )
+
+    def _spread_memes(self, tick: int, log: EventLog) -> None:
+        infected = [a for a in self.alive_agents() if a.infected_meme]
+        clean = [a for a in self.alive_agents() if not a.infected_meme]
+        for src in infected:
+            for dst in clean:
+                if math.hypot(src.x - dst.x, src.y - dst.y) <= config.MEME_INFECTION_RADIUS:
+                    if dst.apply_meme(src.infected_meme, src.goal, tick):
+                        log.add(
+                            tick,
+                            "meme",
+                            f"{src.agent_id} → {dst.agent_id}: мем «{src.infected_meme}»",
+                            self.name,
+                        )
+
+    def _divine_event(self, tick: int, rng: np.random.Generator, log: EventLog, reason: str) -> None:
+        alive = self.alive_agents()
+        if not alive:
+            return
+        chosen = alive[int(rng.integers(0, len(alive)))]
+        chosen.energy = min(config.AGENT_MAX_ENERGY, chosen.energy + 40)
+        # Скачок «интеллекта»: расширяем память мета-событием и чуть сдвигаем геном к удивлению.
+        chosen.remember(tick, "divine", reason)
+        chosen.genome["surprise"] = chosen.genome.get("surprise", 0.2) + 0.12
+        total = sum(chosen.genome.values())
+        chosen.genome = {k: v / total for k, v in chosen.genome.items()}
+        art = Artifact(
+            artifact_id=_sid("D"),
+            x=chosen.x,
+            y=chosen.y,
+            kind="relic",
+            power=1.0,
+            created_tick=tick,
+            author_id=chosen.agent_id,
+            ttl=120,
+        )
+        self.artifacts.append(art)
+        log.add(
+            tick,
+            "divine",
+            f"{chosen.agent_id} получил реликвию и скачок удивления ({reason})",
+            self.name,
+        )
+
+    def _kill(self, agent: Agent, tick: int, log: EventLog, reason: str) -> None:
+        if not agent.alive:
+            return
+        agent.alive = False
+        agent.energy = 0.0
+        agent.remember(tick, "death", reason)
+        self.deaths += 1
+        log.add(tick, "death", f"{agent.agent_id} погиб ({reason})", self.name)
+
+    def receive_traveler(self, agent: Agent, tick: int, rng: np.random.Generator) -> None:
+        agent.bubble_id = self.bubble_id
+        agent.traveled_wormhole = True
+        ang = float(rng.uniform(0, 2 * math.pi))
+        rad = float(rng.uniform(0.2, 0.55) * self.physics.radius)
+        agent.x = math.cos(ang) * rad
+        agent.y = math.sin(ang) * rad
+        agent.vx *= 0.4
+        agent.vy *= 0.4
+        agent.energy *= 0.75
+        agent.remember(tick, "wormhole", f"прибыл в {self.name}")
+        if agent not in self.agents:
+            self.agents.append(agent)
+
+    def stats(self) -> dict:
+        alive = self.alive_agents()
+        goals = {g: 0 for g in config.GOALS}
+        for a in alive:
+            goals[a.goal] = goals.get(a.goal, 0) + 1
+        return {
+            "name": self.name,
+            "alive": len(alive),
+            "dead": self.deaths,
+            "births": self.births,
+            "energy": float(sum(a.energy for a in alive)),
+            "avg_energy": float(np.mean([a.energy for a in alive])) if alive else 0.0,
+            "tribes": len(self.social.tribes()),
+            "civs": len(self.social.civilizations()),
+            "artifacts": len(self.artifacts),
+            "particles": len(self.particles),
+            "radius": self.physics.radius,
+            "g": self.physics.effective_g(),
+            "c": self.physics.effective_c(),
+            "entropy": self.physics.effective_entropy(),
+            "goals": goals,
+            "collapsed": self.collapsed,
+            "generation_max": max((a.generation for a in alive), default=0),
+        }
+
+    def to_dict(self) -> dict:
+        return {
+            "bubble_id": self.bubble_id,
+            "name": self.name,
+            "flavor": self.flavor,
+            "physics": self.physics.to_dict(),
+            "agents": [a.to_dict() for a in self.agents],
+            "particles": [p.to_dict() for p in self.particles],
+            "artifacts": [a.to_dict() for a in self.artifacts],
+            "social": self.social.to_dict(),
+            "field": self.field.to_dict(),
+            "collapsed": self.collapsed,
+            "deaths": self.deaths,
+            "births": self.births,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict, rng: np.random.Generator) -> "Bubble":
+        bubble = cls.__new__(cls)
+        bubble.bubble_id = data["bubble_id"]
+        bubble.name = data["name"]
+        bubble.flavor = dict(data.get("flavor", {}))
+        bubble.physics = PhysicsState.from_dict(data["physics"])
+        bubble.agents = [Agent.from_dict(a) for a in data.get("agents", [])]
+        bubble.particles = [Particle.from_dict(p) for p in data.get("particles", [])]
+        bubble.artifacts = [Artifact.from_dict(a) for a in data.get("artifacts", [])]
+        bubble.social = SocialGraph.from_dict(data.get("social", {}))
+        bubble.field = EmotionField.from_dict(data.get("field", {}))
+        bubble.collapsed = data.get("collapsed", False)
+        bubble.deaths = data.get("deaths", 0)
+        bubble.births = data.get("births", 0)
+        return bubble
+
+
+class Multiverse:
+    def __init__(self, seed: int = config.DEFAULT_SEED, real_x: bool = False):
+        self.seed = seed
+        self.rng = np.random.default_rng(seed)
+        self.tick = 0
+        self.time_scale = 1  # 0 = пауза, 1/2/5/10 = ускорение (в интерактиве)
+        self.frozen = False
+        self.x_source: XDataSource = make_x_source(self.rng, real=real_x)
+        self.bubbles: List[Bubble] = [Bubble(i, self.rng) for i in range(config.NUM_BUBBLES)]
+        self.wormholes: List[Wormhole] = []
+        self.log = EventLog()
+        self.detector = EmergentDetector()
+        self.last_field = EmotionField()
+        self.log.add(0, "boot", f"мультивселенная зажглась, seed={seed}, пузырей={config.NUM_BUBBLES}")
+        self._ingest_x(initial=True)
+
+    def active_wormholes(self) -> List[Wormhole]:
+        return [w for w in self.wormholes if w.ttl > 0]
+
+    def step(self) -> None:
+        if self.frozen:
+            return
+        self.tick += 1
+
+        if self.tick % config.TICKS_PER_X_UPDATE == 0:
+            self._ingest_x()
+
+        # Червоточины стареют.
+        for wh in self.wormholes:
+            wh.ttl -= 1
+        closing = [w for w in self.wormholes if w.ttl == 0]
+        for wh in closing:
+            self.log.add(
+                self.tick,
+                "wormhole",
+                f"туннель {self.bubbles[wh.a].name} ⇄ {self.bubbles[wh.b].name} закрылся",
+            )
+        self.wormholes = [w for w in self.wormholes if w.ttl > 0]
+
+        pending: List[Tuple[Agent, Wormhole, int]] = []
+        for bubble in self.bubbles:
+            transfers = bubble.tick(self.tick, self.rng, self.wormholes, self.log)
+            for agent, wh in transfers:
+                pending.append((agent, wh, bubble.bubble_id))
+
+        for agent, wh, src in pending:
+            dst_id = wh.other(src)
+            src_bubble = self.bubbles[src]
+            dst_bubble = self.bubbles[dst_id]
+            if agent in src_bubble.agents:
+                src_bubble.agents.remove(agent)
+            dst_bubble.receive_traveler(agent, self.tick, self.rng)
+            self.log.add(
+                self.tick,
+                "wormhole",
+                f"{agent.agent_id} прошёл {src_bubble.name} → {dst_bubble.name}",
+                src_bubble.name,
+                emergent=True,
+            )
+
+        for rec in self.detector.observe(self):
+            self.log.add(self.tick, "phenomenon", rec.detail, emergent=True)
+
+    def run(self, n: int) -> None:
+        for _ in range(n):
+            if self.frozen:
+                break
+            self.step()
+
+    def _ingest_x(self, initial: bool = False) -> None:
+        field = self.x_source.fetch(self.tick)
+        self.last_field = field
+        label = "старт" if initial else "обновление X"
+        self.log.add(
+            self.tick,
+            "x",
+            f"{label}: {field.source_label} | "
+            f"доминанта {config.EMOTION_RU[field.dominant()]} "
+            f"I={field.intensity:.2f} | тренды: {', '.join(field.trending[:3])}",
+        )
+        for bubble in self.bubbles:
+            # Лёгкая индивидуальная модуляция, чтобы пузыри не были синхронны один в один.
+            local = EmotionField.from_dict(field.to_dict())
+            jitter = self.rng.normal(0.0, 0.04, size=5)
+            raw = local.as_dict()
+            for i, name in enumerate(config.EMOTIONS):
+                raw[name] = max(0.01, raw[name] + float(jitter[i]))
+            total = sum(raw.values())
+            for name in config.EMOTIONS:
+                setattr(local, name, raw[name] / total)
+            bubble.ingest_field(local, self.tick, self.rng, self.log)
+
+        if field.intensity >= config.WORMHOLE_MIN_INTENSITY:
+            self.maybe_open_wormhole(field.intensity, reason="эмоциональный сверхвсплеск")
+
+        if field.is_burst() and self.rng.random() < 0.45:
+            target = self.bubbles[int(self.rng.integers(0, len(self.bubbles)))]
+            if field.dominant() == "anger":
+                target.physics.g *= 1.15
+                note = "константа G скачкообразно выросла"
+            elif field.dominant() == "joy":
+                target.physics.radius = min(config.MAX_RADIUS, target.physics.radius * 1.08)
+                note = "радиус пузыря скачкообразно вырос"
+            else:
+                target.physics.c *= 1.10
+                note = "потолок скорости временно поднят"
+            self.log.add(self.tick, "constant", note, target.name)
+
+    def maybe_open_wormhole(self, intensity: float, reason: str = "", a: Optional[int] = None, b: Optional[int] = None) -> Optional[Wormhole]:
+        if len(self.active_wormholes()) >= config.MAX_ACTIVE_WORMHOLES:
+            return None
+        if a is None or b is None:
+            pair = self.rng.choice(config.NUM_BUBBLES, size=2, replace=False)
+            a, b = int(pair[0]), int(pair[1])
+        if a == b:
+            return None
+        ba, bb = self.bubbles[a], self.bubbles[b]
+        if ba.collapsed or bb.collapsed:
+            return None
+        ang_a = float(self.rng.uniform(0, 2 * math.pi))
+        ang_b = float(self.rng.uniform(0, 2 * math.pi))
+        ra = ba.physics.radius * 0.55
+        rb = bb.physics.radius * 0.55
+        wh = Wormhole(
+            wormhole_id=_sid("W"),
+            a=a,
+            b=b,
+            ax=math.cos(ang_a) * ra,
+            ay=math.sin(ang_a) * ra,
+            bx=math.cos(ang_b) * rb,
+            by=math.sin(ang_b) * rb,
+            ttl=config.WORMHOLE_DURATION,
+            intensity=intensity,
+            opened_tick=self.tick,
+        )
+        self.wormholes.append(wh)
+        self.log.add(
+            self.tick,
+            "wormhole",
+            f"открыт туннель {ba.name} ⇄ {bb.name} ({reason or 'всплеск'})",
+            emergent=True,
+        )
+        return wh
+
+    def create_event(self, kind: str, bubble_id: Optional[int] = None) -> str:
+        """Ручное вмешательство пользователя."""
+        target = self.bubbles[bubble_id] if bubble_id is not None else self.bubbles[int(self.rng.integers(0, 7))]
+        kind = kind.lower().strip()
+        if kind in {"joy", "радость"}:
+            field = EmotionField(joy=0.7, fear=0.07, anger=0.07, surprise=0.1, disgust=0.06, intensity=0.9, source_label="ручная радость")
+            target.ingest_field(field, self.tick, self.rng, self.log)
+            return f"{target.name}: навязана радость"
+        if kind in {"fear", "страх"}:
+            field = EmotionField(joy=0.05, fear=0.7, anger=0.1, surprise=0.08, disgust=0.07, intensity=0.9, source_label="ручной страх")
+            target.ingest_field(field, self.tick, self.rng, self.log)
+            return f"{target.name}: навязан страх"
+        if kind in {"anger", "гнев"}:
+            field = EmotionField(joy=0.05, fear=0.1, anger=0.7, surprise=0.08, disgust=0.07, intensity=0.92, source_label="ручной гнев")
+            target.ingest_field(field, self.tick, self.rng, self.log)
+            return f"{target.name}: навязан гнев"
+        if kind in {"surprise", "удивление"}:
+            field = EmotionField(joy=0.1, fear=0.08, anger=0.08, surprise=0.66, disgust=0.08, intensity=0.9, source_label="ручное удивление")
+            target.ingest_field(field, self.tick, self.rng, self.log)
+            return f"{target.name}: навязано удивление"
+        if kind in {"disgust", "отвращение"}:
+            field = EmotionField(joy=0.06, fear=0.1, anger=0.12, surprise=0.08, disgust=0.64, intensity=0.9, source_label="ручное отвращение")
+            target.ingest_field(field, self.tick, self.rng, self.log)
+            return f"{target.name}: навязано отвращение"
+        if kind in {"divine", "бог", "grok"}:
+            field = EmotionField(joy=0.2, fear=0.1, anger=0.08, surprise=0.5, disgust=0.12, intensity=0.95, source_label="ручной Grok", divine=True, divine_reason="прямое вмешательство оператора")
+            target.ingest_field(field, self.tick, self.rng, self.log)
+            return f"{target.name}: божественное событие"
+        if kind in {"meme", "мем"}:
+            target._seed_meme(self.tick, {"name": "operator_signal", "goal": "exploration"}, self.rng, self.log)
+            return f"{target.name}: посеян операторский мем"
+        return f"неизвестный тип события: {kind}"
+
+    def summary(self) -> dict:
+        return {
+            "tick": self.tick,
+            "hours": self.tick,
+            "alive": sum(len(b.alive_agents()) for b in self.bubbles),
+            "deaths": sum(b.deaths for b in self.bubbles),
+            "births": sum(b.births for b in self.bubbles),
+            "tribes": sum(len(b.social.tribes()) for b in self.bubbles),
+            "civs": sum(len(b.social.civilizations()) for b in self.bubbles),
+            "wormholes": len(self.active_wormholes()),
+            "phenomena": len(self.detector.seen),
+            "collapsed": sum(1 for b in self.bubbles if b.collapsed),
+            "field": self.last_field.to_dict(),
+            "bubbles": [b.stats() for b in self.bubbles],
+        }
+
+    def to_dict(self) -> dict:
+        return {
+            "seed": self.seed,
+            "tick": self.tick,
+            "time_scale": self.time_scale,
+            "frozen": self.frozen,
+            "bubbles": [b.to_dict() for b in self.bubbles],
+            "wormholes": [w.to_dict() for w in self.wormholes],
+            "log": self.log.to_dict(),
+            "detector": self.detector.to_dict(),
+            "last_field": self.last_field.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Multiverse":
+        mv = cls.__new__(cls)
+        mv.seed = data.get("seed", config.DEFAULT_SEED)
+        mv.rng = np.random.default_rng(mv.seed + data.get("tick", 0))
+        mv.tick = data.get("tick", 0)
+        mv.time_scale = data.get("time_scale", 1)
+        mv.frozen = data.get("frozen", False)
+        mv.x_source = make_x_source(mv.rng, real=False)
+        mv.bubbles = [Bubble.from_dict(b, mv.rng) for b in data.get("bubbles", [])]
+        mv.wormholes = [Wormhole.from_dict(w) for w in data.get("wormholes", [])]
+        mv.log = EventLog.from_dict(data.get("log", {}))
+        mv.detector = EmergentDetector.from_dict(data.get("detector", {}))
+        mv.last_field = EmotionField.from_dict(data.get("last_field", {}))
+        return mv
