@@ -1,0 +1,1 @@
+t=0001 ✦ phenomenon       Зенит: заражённые ['build_in_public', 'main_character', 'touch_grass'] пространственно отделились от чистых (разрыв 41.1)

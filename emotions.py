@@ -54,6 +54,10 @@ class EmotionField:
     def is_burst(self) -> bool:
         return self.intensity >= config.BURST_THRESHOLD
 
+    def distance(self, other: "EmotionField") -> float:
+        """L1-расстояние между двумя фонами (0 — идентичны, 2 — противоположны)."""
+        return sum(abs(self.as_dict()[name] - other.as_dict()[name]) for name in config.EMOTIONS)
+
     def to_dict(self) -> dict:
         return {
             "joy": self.joy,
@@ -84,6 +88,61 @@ class EmotionField:
             divine=data.get("divine", False),
             divine_reason=data.get("divine_reason", ""),
         )
+
+
+def average_fields(fields: List[EmotionField], label: str = "ensemble") -> EmotionField:
+    """Сводка по нескольким локальным лентам — только для заголовка дашборда."""
+    if not fields:
+        return EmotionField(source_label=label)
+    acc = {name: 0.0 for name in config.EMOTIONS}
+    intensity = 0.0
+    divine = False
+    reason = ""
+    trending: List[str] = []
+    memes: List[Dict] = []
+    for field in fields:
+        for name, value in field.as_dict().items():
+            acc[name] += value
+        intensity += field.intensity
+        if field.divine:
+            divine = True
+            reason = field.divine_reason or reason
+        for tag in field.trending:
+            if tag not in trending:
+                trending.append(tag)
+        for meme in field.viral_memes:
+            if meme not in memes:
+                memes.append(meme)
+    n = float(len(fields))
+    components = normalize_components({k: v / n for k, v in acc.items()})
+    return EmotionField(
+        joy=components["joy"],
+        fear=components["fear"],
+        anger=components["anger"],
+        surprise=components["surprise"],
+        disgust=components["disgust"],
+        intensity=float(np.clip(intensity / n, 0.15, 1.0)),
+        source_label=label,
+        trending=trending[:6],
+        viral_memes=memes[:3],
+        divine=divine,
+        divine_reason=reason,
+    )
+
+
+def weather_divergence(fields: List[EmotionField]) -> float:
+    """Доля уникальных доминант + средняя попарная дистанция."""
+    if len(fields) < 2:
+        return 0.0
+    unique = len({field.dominant() for field in fields}) / len(fields)
+    pairs = 0
+    dist = 0.0
+    for i, a in enumerate(fields):
+        for b in fields[i + 1 :]:
+            dist += a.distance(b)
+            pairs += 1
+    mean_d = (dist / pairs) if pairs else 0.0
+    return float(0.55 * unique + 0.45 * min(1.0, mean_d))
 
 
 def normalize_components(raw: Dict[str, float]) -> Dict[str, float]:

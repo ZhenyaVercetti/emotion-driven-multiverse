@@ -110,7 +110,8 @@ def _panel(ax, title: str) -> None:
 
 def _draw_bubble(ax, mv: Multiverse, bubble) -> None:
     r = bubble.physics.radius
-    title = f"{bubble.name}  ·  {len(bubble.alive_agents())} живых"
+    local = config.EMOTION_RU.get(bubble.field.dominant(), "?")
+    title = f"{bubble.name}  ·  {len(bubble.alive_agents())} живых  ·  {local} {bubble.field.intensity:.2f}"
     if bubble.collapsed:
         title += "  [коллапс]"
     _panel(ax, title)
@@ -187,13 +188,28 @@ def _draw_bubble(ax, mv: Multiverse, bubble) -> None:
 
 
 def _draw_emotions(ax, mv: Multiverse) -> None:
+    if config.LOCAL_X_WEATHER:
+        _panel(ax, "Локальные ленты X")
+        names = [b.name for b in mv.bubbles]
+        vals = [b.field.intensity for b in mv.bubbles]
+        colors = [EMOTION_COLOR.get(b.field.dominant(), "#888") for b in mv.bubbles]
+        ax.barh(names[::-1], vals[::-1], color=colors[::-1], height=0.62)
+        ax.set_xlim(0, 1)
+        ax.set_xlabel("интенсивность", color="#7d8798", fontsize=8)
+        for spine_name in ("top", "right"):
+            ax.spines[spine_name].set_visible(False)
+        for i, bubble in enumerate(mv.bubbles):
+            y = len(mv.bubbles) - 1 - i
+            tag = config.EMOTION_RU[bubble.field.dominant()][:4]
+            ax.text(min(0.97, bubble.field.intensity + 0.02), y, tag, va="center", color="#d5deea", fontsize=7)
+        return
     _panel(ax, "Эмоциональный фон X")
     field = mv.last_field
     names = list(config.EMOTIONS)
     vals = [getattr(field, n) for n in names]
     colors = [EMOTION_COLOR[n] for n in names]
     labels = [config.EMOTION_RU[n] for n in names]
-    bars = ax.barh(labels, vals, color=colors, height=0.62)
+    ax.barh(labels, vals, color=colors, height=0.62)
     ax.set_xlim(0, 1)
     ax.set_xlabel("доля", color="#7d8798", fontsize=8)
     for spine_name in ("top", "right"):
@@ -209,7 +225,7 @@ def _draw_stats(ax, mv: Multiverse) -> None:
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.axis("off")
-    header = f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'смерти':>8}{'Ē':>7}{'Emin':>6}{'плем':>6}{'цив':>5}{'туш':>5}  цели"
+    header = f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'смерти':>8}{'Ē':>7}{'погода':<10}{'I':>5}{'плем':>5}{'цив':>4}  цели"
     lines = [header, "-" * 96]
     for st in (b.stats() for b in mv.bubbles):
         goals = st["goals"]
@@ -220,10 +236,11 @@ def _draw_stats(ax, mv: Multiverse) -> None:
             f"тв {goals['creativity']}"
         )
         mark = " †" if st["collapsed"] else ""
+        w = config.EMOTION_RU.get(st.get("weather", ""), "?")[:8]
         lines.append(
             f"{st['name']+mark:<14}{st['alive']:>6}{st['births']:>6}{st['dead']:>8}"
-            f"{st['avg_energy']:>7.1f}{st['min_energy']:>6.0f}{st['tribes']:>6}{st['civs']:>5}"
-            f"{st['carcasses']:>5}  {gtxt}"
+            f"{st['avg_energy']:>7.1f} {w:<10}{st.get('weather_i', 0):>5.2f}"
+            f"{st['tribes']:>5}{st['civs']:>4}  {gtxt}"
         )
     sm = mv.summary()
     causes = sm.get("death_causes", {})
@@ -268,11 +285,12 @@ def print_console_dashboard(mv: Multiverse) -> None:
     print(f"  X: {field.source_label}   I={field.intensity:.2f}   доминанта={config.EMOTION_RU[field.dominant()]}")
     print(f"  тренды: {', '.join(field.trending)}   divine={field.divine}")
     print(bar)
-    print(f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'см.':>6}{'Ē':>7}{'Emin':>6}{'G':>7}{'S':>7}{'плем':>6}{'цив':>5}")
+    print(f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'см.':>6}{'Ē':>7}{'погода':<12}{'I':>5}{'плем':>6}{'цив':>5}")
     for st in sm["bubbles"]:
+        w = config.EMOTION_RU.get(st.get("weather", ""), st.get("weather", "?"))
         print(
             f"{st['name']:<14}{st['alive']:>6}{st['births']:>6}{st['dead']:>6}"
-            f"{st['avg_energy']:>7.1f}{st['min_energy']:>6.0f}{st['g']:>7.2f}{st['entropy']:>7.2f}"
+            f"{st['avg_energy']:>7.1f}  {w:<12}{st.get('weather_i', 0):>5.2f}"
             f"{st['tribes']:>6}{st['civs']:>5}"
         )
     print("-" * 88)
@@ -284,6 +302,10 @@ def print_console_dashboard(mv: Multiverse) -> None:
         f"туннелей={sm['wormholes']}  феноменов={sm['phenomena']}  коллапсов={sm['collapsed']}"
     )
     print(f"причины смертей: {cause_txt}")
+    if sm.get("local_weather"):
+        mosaic = sm.get("weather_mosaic") or {}
+        bits = [f"{n}:{config.EMOTION_RU.get(v['dom'], v['dom'])}" for n, v in mosaic.items()]
+        print(f"локальные ленты (разброс {sm.get('weather_divergence', 0):.2f}): {', '.join(bits)}")
     print("-" * 88)
     print("последние события:")
     for ev in mv.log.recent(14):

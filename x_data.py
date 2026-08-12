@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Protocol, Tuple
 import numpy as np
 
 import config
-from emotions import EmotionField, normalize_components
+from emotions import EmotionField, average_fields, normalize_components
 
 XAI_API_URL = "https://api.x.ai/v1/responses"
 XAI_DEFAULT_MODEL = "grok-4.5"
@@ -35,6 +35,9 @@ LIVE_CACHE_PATH = Path("snapshots") / "x_live_cache.json"
 
 class XDataSource(Protocol):
     def fetch(self, tick: int) -> EmotionField:
+        ...
+
+    def fetch_pack(self, tick: int) -> Dict[int, EmotionField]:
         ...
 
 
@@ -142,6 +145,36 @@ class MockXDataSource:
             divine=bool(frame["divine"]),
             divine_reason=frame["divine_reason"],
         )
+
+    def fetch_pack(self, tick: int) -> Dict[int, EmotionField]:
+        """Каждый пузырь читает свой кадр сценария со сдвигом."""
+        if not config.LOCAL_X_WEATHER:
+            field = self.fetch(tick)
+            return {i: EmotionField.from_dict(field.to_dict()) for i in range(config.NUM_BUBBLES)}
+        pack: Dict[int, EmotionField] = {}
+        cycle = max(tick, 0) // config.TICKS_PER_X_UPDATE
+        for bubble_id in range(config.NUM_BUBBLES):
+            idx = (cycle + bubble_id) % len(_SCRIPT)
+            frame = _SCRIPT[idx]
+            noisy = {}
+            for name, value in frame["emotions"].items():
+                noisy[name] = max(0.01, value + float(self.rng.normal(0.0, 0.04)))
+            components = normalize_components(noisy)
+            intensity = float(np.clip(frame["intensity"] + self.rng.normal(0.0, 0.03), 0.15, 1.0))
+            pack[bubble_id] = EmotionField(
+                joy=components["joy"],
+                fear=components["fear"],
+                anger=components["anger"],
+                surprise=components["surprise"],
+                disgust=components["disgust"],
+                intensity=intensity,
+                source_label=f"[mock local {config.BUBBLE_NAMES[bubble_id]}] {frame['label']}",
+                trending=list(frame["trending"]),
+                viral_memes=[dict(m) for m in frame["memes"]],
+                divine=bool(frame["divine"]),
+                divine_reason=frame["divine_reason"],
+            )
+        return pack
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +451,129 @@ def fetch_via_live_cache(tick: int) -> Tuple[EmotionField, List[dict], str]:
     return field, posts, f"cache[{index}/{len(batches)}]"
 
 
+_LENS_HINTS = {
+    "joy": ("радость", "we did it", "joy"),
+    "anger": ("гнев", "hate", "outrage"),
+    "surprise": ("удивлен", "wow", "surprise"),
+    "divine": ("grok", "xai", "divine"),
+    "mixed": ("сейчас", "mixed", "ordinary"),
+    "fear": ("страх", "crash", "fear"),
+    "disgust": ("отвращен", "disgust", "cringe"),
+}
+
+
+def _index_batches_by_lens(batches: List[dict]) -> Dict[str, int]:
+    keyed: Dict[str, int] = {}
+    unused = set(range(len(batches)))
+    for lens, hints in _LENS_HINTS.items():
+        for i, batch in enumerate(batches):
+            if i not in unused:
+                continue
+            label = str(batch.get("label") or "").lower()
+            if any(h in label for h in hints):
+                keyed[lens] = i
+                unused.discard(i)
+                break
+    # Если какой-то линзе не нашлось метки — добиваем оставшимися пачками.
+    for lens in config.BUBBLE_LENSES:
+        if lens in keyed:
+            continue
+        if unused:
+            keyed[lens] = unused.pop()
+    return keyed
+
+
+def _batch_for_bubble(bubble_id: int, tick: int, batches: List[dict]) -> Tuple[dict, int]:
+    """Домашняя линза + сдвиг по циклам. Соседи всегда на разных срезах."""
+    keyed = _index_batches_by_lens(batches)
+    order = list(config.BUBBLE_LENSES)
+    cycle = max(tick, 0) // config.TICKS_PER_X_UPDATE
+    home = bubble_id % len(order)
+    lens = order[(home + cycle) % len(order)]
+    index = keyed.get(lens, home % len(batches))
+    return batches[index], index
+
+
+def fetch_via_live_cache_pack(tick: int) -> Dict[int, EmotionField]:
+    batches = load_live_cache()
+    if not batches:
+        raise RuntimeError(f"нет живого кэша {LIVE_CACHE_PATH}")
+    pack: Dict[int, EmotionField] = {}
+    for bubble_id in range(config.NUM_BUBBLES):
+        batch, index = _batch_for_bubble(bubble_id, tick, batches)
+        posts = list(batch.get("posts") or [])
+        label = batch.get("label") or f"slice-{index}"
+        captured = batch.get("captured_at") or "?"
+        name = config.BUBBLE_NAMES[bubble_id]
+        lens = config.BUBBLE_LENSES[bubble_id]
+        pack[bubble_id] = classify_posts(
+            posts,
+            f"[local {name}/{lens} x_keyword_search {label} @ {captured}]",
+        )
+    return pack
+
+
+def fetch_via_xai_api_pack(tick: int, api_key: str) -> Dict[int, EmotionField]:
+    """Один вызов x_search: семь разных срезов ленты."""
+    today = date.today()
+    from_date = (today - timedelta(days=2)).isoformat()
+    lenses = list(config.BUBBLE_LENSES)
+    names = list(config.BUBBLE_NAMES)
+    prompt = (
+        "Search X RIGHT NOW for SEVEN DIFFERENT slices of the timeline. "
+        "Use x_search. Slices:\n"
+        "0 joy/celebration latest high-engagement\n"
+        "1 anger/outrage/hate/ratio\n"
+        "2 surprise/wow/shock unexpected\n"
+        "3 Grok OR xAI OR мультивселенная OR multiverse\n"
+        "4 mixed latest high engagement (last hours)\n"
+        "5 fear/crash/war/panic/breaking\n"
+        "6 disgust/cringe/nauseous/gross\n"
+        "Reply with ONLY JSON:\n"
+        '{"slices":[{"id":0,"posts":[{"text":"...","likes":0,"reposts":0}]}]}"\n'
+        "Each slice needs 5-8 real posts you found. No markdown."
+    )
+    model = os.environ.get("XAI_MODEL", XAI_DEFAULT_MODEL)
+    body = {
+        "model": model,
+        "input": prompt,
+        "tools": [{"type": "x_search", "from_date": from_date}],
+    }
+    request = urllib.request.Request(
+        XAI_API_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "emotion-driven-multiverse/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"xAI HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"xAI сеть недоступна: {exc.reason}") from exc
+
+    parsed = _parse_json_blob(_extract_output_text(payload)) or {}
+    slices = {int(item.get("id", -1)): item for item in parsed.get("slices") or [] if isinstance(item, dict)}
+    if len(slices) < 3:
+        raise RuntimeError("xAI pack: мало срезов, падаю в кэш")
+    pack: Dict[int, EmotionField] = {}
+    for bubble_id in range(config.NUM_BUBBLES):
+        item = slices.get(bubble_id) or slices.get(bubble_id % max(len(slices), 1))
+        posts = list((item or {}).get("posts") or [])
+        if not posts:
+            raise RuntimeError(f"xAI pack: пустой срез {bubble_id}")
+        name = names[bubble_id]
+        lens = lenses[bubble_id]
+        pack[bubble_id] = classify_posts(posts, f"[local {name}/{lens} x_search api t={tick}]")
+    return pack
+
+
 class RealXDataSource:
     """Живой X. API → кэш Grok-инструментов → мок."""
 
@@ -429,48 +585,72 @@ class RealXDataSource:
         self.last_channel: str = "uninitialized"
 
     def fetch(self, tick: int) -> EmotionField:
+        pack = self.fetch_pack(tick)
+        return average_fields(list(pack.values()), label=f"ensemble t={tick}")
+
+    def fetch_pack(self, tick: int) -> Dict[int, EmotionField]:
         if not self.enabled:
-            field = self.fallback.fetch(tick)
-            field.source_label = f"[mock] {field.source_label}"
-            return field
+            return self.fallback.fetch_pack(tick)
         try:
-            field = self._fetch_real(tick)
+            pack = self._fetch_real_pack(tick)
             self.last_error = None
-            self.history.append(
-                {
-                    "tick": tick,
-                    "channel": self.last_channel,
-                    "label": field.source_label,
-                    "dominant": field.dominant(),
-                    "intensity": field.intensity,
-                    "emotions": field.as_dict(),
-                    "trending": list(field.trending),
-                    "divine": field.divine,
-                    "memes": [m.get("name") for m in field.viral_memes],
-                }
-            )
-            return field
+            self._record_pack(tick, pack)
+            return pack
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
-            _log(f"t={tick} реальный X недоступен → мок. {self.last_error}")
-            field = self.fallback.fetch(tick)
-            field.source_label = f"[fallback] {field.source_label}"
+            _log(f"t={tick} реальный pack недоступен → мок. {self.last_error}")
             self.last_channel = "fallback-mock"
-            self.history.append(
-                {
-                    "tick": tick,
-                    "channel": self.last_channel,
-                    "label": field.source_label,
-                    "dominant": field.dominant(),
-                    "intensity": field.intensity,
-                    "emotions": field.as_dict(),
-                    "trending": list(field.trending),
-                    "divine": field.divine,
-                    "memes": [m.get("name") for m in field.viral_memes],
-                    "error": self.last_error,
-                }
+            pack = self.fallback.fetch_pack(tick)
+            self._record_pack(tick, pack, error=self.last_error)
+            return pack
+
+    def _record_pack(self, tick: int, pack: Dict[int, EmotionField], error: Optional[str] = None) -> None:
+        snapshot = {
+            "tick": tick,
+            "channel": self.last_channel,
+            "local": bool(config.LOCAL_X_WEATHER),
+            "bubbles": {},
+        }
+        if error:
+            snapshot["error"] = error
+        for bid, field in pack.items():
+            snapshot["bubbles"][str(bid)] = {
+                "name": config.BUBBLE_NAMES[bid],
+                "lens": config.BUBBLE_LENSES[bid],
+                "label": field.source_label,
+                "dominant": field.dominant(),
+                "intensity": field.intensity,
+                "emotions": field.as_dict(),
+                "trending": list(field.trending),
+                "divine": field.divine,
+                "memes": [m.get("name") for m in field.viral_memes],
+            }
+        self.history.append(snapshot)
+
+    def _fetch_real_pack(self, tick: int) -> Dict[int, EmotionField]:
+        if not config.LOCAL_X_WEATHER:
+            field = self._fetch_real(tick)
+            return {i: EmotionField.from_dict(field.to_dict()) for i in range(config.NUM_BUBBLES)}
+        key = resolve_xai_api_key()
+        if key:
+            _log(f"t={tick} канал: xAI x_search × 7 локальных срезов")
+            pack = fetch_via_xai_api_pack(tick, key)
+            self.last_channel = "xai-x_search-local"
+            for bid, field in pack.items():
+                _log(
+                    f"t={tick} {config.BUBBLE_NAMES[bid]}: {field.dominant()} "
+                    f"I={field.intensity:.2f} {field.source_label}"
+                )
+            return pack
+        _log(f"t={tick} XAI_API_KEY нет — локальные срезы из кэша Grok-инструментов")
+        pack = fetch_via_live_cache_pack(tick)
+        self.last_channel = "grok-tools-local"
+        for bid, field in pack.items():
+            _log(
+                f"t={tick} {config.BUBBLE_NAMES[bid]}/{config.BUBBLE_LENSES[bid]}: "
+                f"{field.dominant()} I={field.intensity:.2f}"
             )
-            return field
+        return pack
 
     def _fetch_real(self, tick: int) -> EmotionField:
         key = resolve_xai_api_key()
@@ -525,7 +705,28 @@ def probe_real_x() -> dict:
     except Exception as exc:
         report["cache_error"] = f"{type(exc).__name__}: {exc}"
         _log(f"probe: кэш недоступен — {report['cache_error']}")
+    try:
+        pack = fetch_via_live_cache_pack(0)
+        report["local_pack"] = {
+            config.BUBBLE_NAMES[i]: {
+                "lens": config.BUBBLE_LENSES[i],
+                "dominant": pack[i].dominant(),
+                "intensity": pack[i].intensity,
+            }
+            for i in pack
+        }
+        report["local_dominants"] = sorted({pack[i].dominant() for i in pack})
+        _log(f"probe: локальный pack доминанты={report['local_dominants']}")
+    except Exception as exc:
+        report["local_pack_error"] = f"{type(exc).__name__}: {exc}"
     return report
+
+
+def fetch_weather_pack(source: XDataSource, tick: int) -> Dict[int, EmotionField]:
+    if hasattr(source, "fetch_pack"):
+        return source.fetch_pack(tick)  # type: ignore[attr-defined]
+    field = source.fetch(tick)
+    return {i: EmotionField.from_dict(field.to_dict()) for i in range(config.NUM_BUBBLES)}
 
 
 def make_x_source(rng: np.random.Generator, real: bool = False) -> XDataSource:
