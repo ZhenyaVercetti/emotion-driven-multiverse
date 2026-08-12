@@ -1,0 +1,89 @@
+{
+  "captured_at": "2026-08-13",
+  "source": "Grok tools x_keyword_search + x_semantic_search",
+  "note": "Реальные посты X, снятые в сессии агента. Используется, если нет XAI_API_KEY.",
+  "batches": [
+    {
+      "label": "сейчас / mixed latest",
+      "captured_at": "2026-08-12T21:18Z",
+      "posts": [
+        {"text": "Haha what a madness that was. 7-0, was just wow! Never happen again that", "likes": 60, "reposts": 2},
+        {"text": "THANK YOU SO MUCH BO!!! You did an excellent job, I'm so happy to see it!!", "likes": 40, "reposts": 2},
+        {"text": "Fuck Ai, Fuck you Twitch for even thinking this shit was okay. I hate the times we live in", "likes": 29, "reposts": 0},
+        {"text": "@grok is the best runescape bot farm manager", "likes": 0, "reposts": 0},
+        {"text": "کم کم دارم به هوش مصنوعی grok ایمان میارم", "likes": 0, "reposts": 0},
+        {"text": "I hate this feeling. Losing is always hard. I'm just so sorry.", "likes": 136, "reposts": 5},
+        {"text": "disgusted, pissed off, and extremely nauseous all at the same time.", "likes": 9, "reposts": 1}
+      ]
+    },
+    {
+      "label": "радость / we did it",
+      "captured_at": "2026-08-12T20:16Z",
+      "posts": [
+        {"text": "We did it!! This commission service officially opens tomorrow! Whoa, that's amazing!!", "likes": 112, "reposts": 1},
+        {"text": "it stings, but I'm still proud of jl — so many people chose to show their love. we did well!", "likes": 640, "reposts": 182},
+        {"text": "Honestly, one of the best concert experiences I've ever had. So worth it. I really love this.", "likes": 198, "reposts": 59},
+        {"text": "That's Love. It was a happy ending. Irene did it all for Gen to be Happy", "likes": 37, "reposts": 7},
+        {"text": "wow that looked incredible, did you have fun?", "likes": 897, "reposts": 67}
+      ]
+    },
+    {
+      "label": "страх / market crash",
+      "captured_at": "2026-08-12",
+      "posts": [
+        {"text": "BREAKING: MICHAEL BURRY JUST WARNED THE STOCK MARKET IS NEAR A MAJOR TOP AND COULD FACE A 1987 STYLE CRASH. THE NEXT MAJOR DUMP IS CLOSE.", "likes": 230, "reposts": 35},
+        {"text": "BREAKING: CHINA WILL DUMP $147,000,000,000 IN U.S. TREASURIES. LOOKS LIKE ANOTHER MARKET CRASH IS COMING", "likes": 1479, "reposts": 490},
+        {"text": "JAPAN WILL DUMP $620 BILLION IN U.S. STOCKS. THE MARKETS CRASHED 10-15% LAST TIME. LOOKS LIKE THE MARKET WILL CRASH AGAIN SOON", "likes": 184, "reposts": 47},
+        {"text": "WARREN BUFFETT SAID THE RECENT MARKET CRASH WAS NOTHING. THE REAL CRASH IS STILL AHEAD.", "likes": 603, "reposts": 99},
+        {"text": "U.S. IS HEADED TOWARD AN ECONOMIC CRISIS THAT COULD DWARF THE 2008 FINANCIAL CRASH", "likes": 153, "reposts": 28}
+      ]
+    },
+    {
+      "label": "гнев / hate + outrage",
+      "captured_at": "2026-08-12T20:40Z",
+      "posts": [
+        {"text": "Fuck Ai, Fuck you Twitch. I hate the times we live in this is so ass", "likes": 29, "reposts": 0},
+        {"text": "These guys love to gaslight and lie to voters. Their lies only work on the dumbest people.", "likes": 39, "reposts": 7},
+        {"text": "I hate that people are trying so hard to box Thandeka. Don't expect her to change for you!", "likes": 68, "reposts": 10},
+        {"text": "Demoralization slop with half truths or outright lies that persuades you to hate Trump", "likes": 20, "reposts": 4},
+        {"text": "Who's stupid bright idea was it for guys to interview a person y'all hate.", "likes": 33, "reposts": 1},
+        {"text": "0-2. Losing is always hard, I hate this feeling.", "likes": 136, "reposts": 5}
+      ]
+    },
+    {
+      "label": "Grok / xAI divine",
+      "captured_at": "2026-08-12T21:18Z",
+      "posts": [
+        {"text": "@grok is the best runescape bot farm manager", "likes": 2, "reposts": 0},
+        {"text": "کم کم دارم به هوش مصنوعی grok ایمان میارم", "likes": 1, "reposts": 0},
+        {"text": "5 choses que j'aime @grok", "likes": 0, "reposts": 0},
+        {"text": "Most Amazon hat kits include liquids. A simple soft brush is what they recommend. — Grok", "likes": 0, "reposts": 0},
+        {"text": "wow she really lived in wonderland all this while", "likes": 370, "reposts": 15},
+        {"text": "We did it!! Whoa that's amazing!!", "likes": 112, "reposts": 1}
+      ]
+    },
+    {
+      "label": "отвращение / disgust",
+      "captured_at": "2026-08-12",
+      "posts": [
+        {"text": "disgusted, pissed off, and extremely nauseous all at the same time.", "likes": 9, "reposts": 1},
+        {"text": "Indignant, disgusted, infuriated, righteous determined - those are closer.", "likes": 1, "reposts": 0},
+        {"text": "So many emotions here ~ astonishment, anger, laughter ~ and not in a complimentary way.", "likes": 1, "reposts": 0},
+        {"text": "Fuck Ai, Fuck you Twitch for even thinking this shit was okay. I hate the times we live in this is so ass", "likes": 29, "reposts": 0},
+        {"text": "These guys love to gaslight and lie. You'd think in 2026 these people would learn.", "likes": 39, "reposts": 7}
+      ]
+    },
+    {
+      "label": "смесь / late feed",
+      "captured_at": "2026-08-12T21:18Z",
+      "posts": [
+        {"text": "BREAKING: THE STOCK MARKET IS NEAR A MAJOR TOP AND COULD FACE A CRASH. STAY SAFE.", "likes": 230, "reposts": 35},
+        {"text": "We did it!! That's amazing!! I'm so happy and proud.", "likes": 112, "reposts": 1},
+        {"text": "@grok xAI multiverse take — living мультивселенная", "likes": 4, "reposts": 1},
+        {"text": "I hate this feeling. Losing is always hard.", "likes": 136, "reposts": 5},
+        {"text": "disgusted and nauseous. cringe cascade.", "likes": 9, "reposts": 1},
+        {"text": "wow never happen again that. unbelievable.", "likes": 60, "reposts": 2}
+      ]
+    }
+  ]
+}

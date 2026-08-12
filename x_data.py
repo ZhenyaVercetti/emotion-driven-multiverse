@@ -1,23 +1,36 @@
 """
 Источник эмоциональных данных с X.
 
-Сейчас работает качественный MockXDataSource: реалистичные тренды,
-всплески, вирусные мемы и редкие упоминания Grok/xAI.
+Каналы (в порядке приоритета):
+  1. Официальный xAI Responses API + встроенный tool `x_search`,
+     если задан XAI_API_KEY (env / .env).
+  2. Живой кэш постов, снятый инструментами Grok (x_keyword_search /
+     x_semantic_search) в этой сессии — snapshots/x_live_cache.json.
+  3. MockXDataSource, если оба канала недоступны.
 
-Чтобы подключить реальный поиск по X, замените фабрику `make_x_source()`
-на RealXDataSource и реализуйте `_fetch_real()` через инструменты
-x_keyword_search / x_semantic_search (см. заготовки ниже).
+Каждый вызов fetch() заново идёт в выбранный канал (каждые 15 тиков).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import List, Optional, Protocol
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Protocol, Tuple
 
 import numpy as np
 
 import config
 from emotions import EmotionField, normalize_components
+
+XAI_API_URL = "https://api.x.ai/v1/responses"
+XAI_DEFAULT_MODEL = "grok-4.5"
+LIVE_CACHE_PATH = Path("snapshots") / "x_live_cache.json"
 
 
 class XDataSource(Protocol):
@@ -131,23 +144,289 @@ class MockXDataSource:
         )
 
 
+# ---------------------------------------------------------------------------
+# Лексикон и правила мемов — локальный анализ, не зависит от LLM
+# ---------------------------------------------------------------------------
+_LEXICON: Dict[str, Tuple[str, ...]] = {
+    "joy": (
+        "happy", "joy", "love", "amazing", "wonderful", "congrats", "congratulations",
+        "we did it", "beautiful", "proud", "celebrate", "won", "win", "lol", "haha",
+        "incredible", "best", "so happy", "thank you", "grateful", "радость", "счасть",
+        "ура", "любим", "горжусь", "wow!",
+    ),
+    "fear": (
+        "scared", "afraid", "fear", "crash", "dump", "collapse", "warning", "danger",
+        "war", "attack", "stay safe", "crisis", "panic", "threat", "breaking",
+        "страх", "ужас", "катастроф", "война", "обвал", "кризис",
+    ),
+    "anger": (
+        "hate", "angry", "rage", "outrage", "shame", "scam", "liar", "lies",
+        "traitor", "ratio", "furious", "pissed", "fuck", "infuriat", "гнев",
+        "ненавиж", "позор", "мошен", "ярость",
+    ),
+    "surprise": (
+        "wow", "whoa", "unbelievable", "shock", "shocked", "unexpected", "wait what",
+        "never happen", "plot twist", "удивл", "шок", "неожидан", "невероятн",
+    ),
+    "disgust": (
+        "disgust", "gross", "cringe", "nauseous", "sickening", "repuls", "nasty",
+        "vile", "отвращ", "кринж", "мерзк", "тошн",
+    ),
+}
+
+_MEME_RULES: Tuple[Tuple[Tuple[str, ...], str, str], ...] = (
+    (("crash", "dump", "market", "crisis"), "doomer_loop", "survival"),
+    (("hate", "ratio", "scam", "liar"), "main_character", "dominance"),
+    (("congrats", "we did it", "so happy", "love this"), "good_vibes_only", "creativity"),
+    (("grok", "xai", "ask grok"), "ask_grok", "exploration"),
+    (("cringe", "disgust", "nauseous"), "touch_grass", "survival"),
+    (("multiverse", "мультивселен"), "living_multiverse", "exploration"),
+    (("ai", "twitch", "opt out"), "build_in_public", "creativity"),
+)
+
+
+def _load_dotenv() -> None:
+    for path in (Path(".env"), Path(__file__).resolve().parent / ".env"):
+        if not path.exists():
+            continue
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def resolve_xai_api_key() -> Optional[str]:
+    _load_dotenv()
+    for name in ("XAI_API_KEY", "xai_api_key"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    key_file = os.environ.get("XAI_API_KEY_FILE", "").strip()
+    if key_file and Path(key_file).exists():
+        text = Path(key_file).read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return None
+
+
+def _log(message: str) -> None:
+    print(f"[x_data] {message}", file=sys.stderr, flush=True)
+
+
+def classify_posts(posts: Iterable[dict], source_label: str) -> EmotionField:
+    """Тональность постов → EmotionField. Вес = log(1 + лайки + репосты)."""
+    scores = {name: 0.0 for name in config.EMOTIONS}
+    weight_sum = 0.0
+    trending: List[str] = []
+    memes: List[Dict] = []
+    divine = False
+    divine_hits: List[str] = []
+    seen_meme = set()
+
+    items = list(posts)
+    if not items:
+        raise ValueError("пустой набор постов — классифицировать нечего")
+
+    for post in items:
+        text = str(post.get("text") or post.get("content") or "")
+        low = text.lower()
+        likes = float(post.get("likes") or post.get("favorites") or 0)
+        reposts = float(post.get("reposts") or post.get("retweets") or 0)
+        weight = 1.0 + np.log1p(max(0.0, likes + 2.0 * reposts))
+        local = {name: 0.0 for name in config.EMOTIONS}
+        for emotion, words in _LEXICON.items():
+            local[emotion] = float(sum(low.count(word) for word in words))
+        if sum(local.values()) <= 0:
+            local["surprise"] = 0.15
+            local["joy"] = 0.10
+        for name in config.EMOTIONS:
+            scores[name] += local[name] * weight
+        weight_sum += weight
+
+        for token in re.findall(r"[#@][\w_]+", text):
+            if token not in trending:
+                trending.append(token)
+        for keys, meme_name, goal in _MEME_RULES:
+            if meme_name in seen_meme:
+                continue
+            if any(k in low for k in keys):
+                memes.append({"name": meme_name, "goal": goal})
+                seen_meme.add(meme_name)
+        for keyword in config.DIVINE_KEYWORDS:
+            if keyword.lower() in low:
+                divine = True
+                if keyword not in divine_hits:
+                    divine_hits.append(keyword)
+
+    components = normalize_components(scores)
+    peak = max(components.values()) if components else 0.2
+    # Интенсивность: насколько фон «острый» и насколько лента «громкая».
+    loud = min(1.0, np.log1p(weight_sum) / 8.0)
+    intensity = float(np.clip(0.28 + 0.55 * peak + 0.25 * loud, 0.18, 1.0))
+    if not trending:
+        trending = [max(components, key=components.get)]
+    reason = ""
+    if divine:
+        reason = "упоминания " + ", ".join(divine_hits[:4])
+    return EmotionField(
+        joy=components["joy"],
+        fear=components["fear"],
+        anger=components["anger"],
+        surprise=components["surprise"],
+        disgust=components["disgust"],
+        intensity=intensity,
+        source_label=source_label,
+        trending=trending[:6],
+        viral_memes=memes[:3],
+        divine=divine,
+        divine_reason=reason,
+    )
+
+
+def _extract_output_text(payload: dict) -> str:
+    if isinstance(payload.get("output_text"), str) and payload["output_text"].strip():
+        return payload["output_text"]
+    chunks: List[str] = []
+    for item in payload.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "message":
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") in {"output_text", "text"}:
+                    chunks.append(str(part.get("text") or ""))
+        if item.get("type") == "output_text" and item.get("text"):
+            chunks.append(str(item["text"]))
+    return "\n".join(chunks).strip()
+
+
+def _parse_json_blob(text: str) -> Optional[dict]:
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"\{[\s\S]*\}", text)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+
+
+def fetch_via_xai_api(tick: int, api_key: str) -> Tuple[EmotionField, List[dict]]:
+    """Живой запрос: Responses API + server-side tool x_search."""
+    today = date.today()
+    from_date = (today - timedelta(days=2)).isoformat()
+    prompt = (
+        "Search X (Twitter) RIGHT NOW for:\n"
+        "1) latest high-engagement posts with strong emotion "
+        "(joy, fear, anger, surprise, disgust) from the last hours;\n"
+        "2) breaking / crash / war / outrage posts;\n"
+        "3) mentions of Grok, xAI, multiverse, мультивселенная.\n"
+        "Use the x_search tool. Then reply with ONLY compact JSON:\n"
+        "{"
+        '"joy":0-1,"fear":0-1,"anger":0-1,"surprise":0-1,"disgust":0-1,'
+        '"intensity":0-1,"trending":["..."],'
+        '"viral_memes":[{"name":"slug","goal":"survival|exploration|dominance|creativity"}],'
+        '"divine":false,"divine_reason":"",'
+        '"posts":[{"text":"...","likes":0,"reposts":0}]'
+        "}\n"
+        "posts: include 8-16 short texts you actually found. No markdown."
+    )
+    model = os.environ.get("XAI_MODEL", XAI_DEFAULT_MODEL)
+    body = {
+        "model": model,
+        "input": prompt,
+        "tools": [{"type": "x_search", "from_date": from_date}],
+    }
+    request = urllib.request.Request(
+        XAI_API_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "emotion-driven-multiverse/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"xAI HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"xAI сеть недоступна: {exc.reason}") from exc
+
+    text = _extract_output_text(payload)
+    parsed = _parse_json_blob(text) or {}
+    posts = list(parsed.get("posts") or [])
+    if posts:
+        field = classify_posts(posts, f"[x_search api t={tick} {model}]")
+        # Если модель явно пометила divine — не спорим.
+        if parsed.get("divine"):
+            field.divine = True
+            field.divine_reason = str(parsed.get("divine_reason") or field.divine_reason)
+        if parsed.get("trending"):
+            field.trending = list(parsed["trending"])[:6]
+        return field, posts
+
+    # Модель вернула только оценки — принимаем их, если они есть.
+    raw = {name: float(parsed.get(name, 0.0)) for name in config.EMOTIONS}
+    if sum(raw.values()) > 0:
+        components = normalize_components(raw)
+        return (
+            EmotionField(
+                joy=components["joy"],
+                fear=components["fear"],
+                anger=components["anger"],
+                surprise=components["surprise"],
+                disgust=components["disgust"],
+                intensity=float(np.clip(parsed.get("intensity", 0.55), 0.18, 1.0)),
+                source_label=f"[x_search api-scores t={tick} {model}]",
+                trending=list(parsed.get("trending") or ["x_search"])[:6],
+                viral_memes=list(parsed.get("viral_memes") or [])[:3],
+                divine=bool(parsed.get("divine")),
+                divine_reason=str(parsed.get("divine_reason") or ""),
+            ),
+            posts,
+        )
+    raise RuntimeError(f"xAI ответ без постов и без оценок: {text[:240]!r}")
+
+
+def load_live_cache() -> List[dict]:
+    if not LIVE_CACHE_PATH.exists():
+        return []
+    data = json.loads(LIVE_CACHE_PATH.read_text(encoding="utf-8"))
+    return list(data.get("batches") or [])
+
+
+def fetch_via_live_cache(tick: int) -> Tuple[EmotionField, List[dict], str]:
+    batches = load_live_cache()
+    if not batches:
+        raise RuntimeError(f"нет живого кэша {LIVE_CACHE_PATH}")
+    index = max(tick, 0) // config.TICKS_PER_X_UPDATE % len(batches)
+    batch = batches[index]
+    posts = list(batch.get("posts") or [])
+    label = batch.get("label") or f"live-cache[{index}]"
+    captured = batch.get("captured_at") or "?"
+    field = classify_posts(posts, f"[grok x_keyword_search {label} @ {captured}]")
+    return field, posts, f"cache[{index}/{len(batches)}]"
+
+
 class RealXDataSource:
-    """
-    Заготовка под живой X.
-
-    Как подключить:
-      1. В make_x_source() верните RealXDataSource().
-      2. В _fetch_real() вызовите x_keyword_search / x_semantic_search
-         по DIVINE_KEYWORDS и эмоциональным маркерам.
-      3. Преобразуйте тональность постов в EmotionField тем же нормализатором.
-
-    Пока реальный канал недоступен, fetch() мягко падает в мок,
-    чтобы симуляция всегда оставалась рабочей.
-    """
+    """Живой X. API → кэш Grok-инструментов → мок."""
 
     def __init__(self, fallback: Optional[MockXDataSource] = None):
         self.fallback = fallback or MockXDataSource(np.random.default_rng(config.DEFAULT_SEED))
-        self.enabled = False  # переключить в True, когда ключи/инструменты готовы
+        self.enabled = True
+        self.history: List[dict] = []
+        self.last_error: Optional[str] = None
+        self.last_channel: str = "uninitialized"
 
     def fetch(self, tick: int) -> EmotionField:
         if not self.enabled:
@@ -155,28 +434,105 @@ class RealXDataSource:
             field.source_label = f"[mock] {field.source_label}"
             return field
         try:
-            return self._fetch_real(tick)
-        except Exception:
+            field = self._fetch_real(tick)
+            self.last_error = None
+            self.history.append(
+                {
+                    "tick": tick,
+                    "channel": self.last_channel,
+                    "label": field.source_label,
+                    "dominant": field.dominant(),
+                    "intensity": field.intensity,
+                    "emotions": field.as_dict(),
+                    "trending": list(field.trending),
+                    "divine": field.divine,
+                    "memes": [m.get("name") for m in field.viral_memes],
+                }
+            )
+            return field
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            _log(f"t={tick} реальный X недоступен → мок. {self.last_error}")
             field = self.fallback.fetch(tick)
             field.source_label = f"[fallback] {field.source_label}"
+            self.last_channel = "fallback-mock"
+            self.history.append(
+                {
+                    "tick": tick,
+                    "channel": self.last_channel,
+                    "label": field.source_label,
+                    "dominant": field.dominant(),
+                    "intensity": field.intensity,
+                    "emotions": field.as_dict(),
+                    "trending": list(field.trending),
+                    "divine": field.divine,
+                    "memes": [m.get("name") for m in field.viral_memes],
+                    "error": self.last_error,
+                }
+            )
             return field
 
     def _fetch_real(self, tick: int) -> EmotionField:
-        """
-        TODO: заменить тело на реальные вызовы X-search.
+        key = resolve_xai_api_key()
+        if key:
+            _log(f"t={tick} канал: xAI Responses API + x_search")
+            field, posts = fetch_via_xai_api(tick, key)
+            self.last_channel = "xai-x_search"
+            _log(
+                f"t={tick} api ok: {field.dominant()} I={field.intensity:.2f} "
+                f"постов={len(posts)} divine={field.divine}"
+            )
+            return field
 
-        Псевдокод:
-            posts = x_keyword_search(query="min_faves:20", limit=10, mode="Latest")
-            grok = x_keyword_search(query="Grok OR xAI OR мультивселенная", limit=5)
-            scores = classify_emotions(posts)
-            divine = any(keyword in text for keyword in config.DIVINE_KEYWORDS)
-        """
-        raise NotImplementedError("Real X-search ещё не подключён")
+        _log(f"t={tick} XAI_API_KEY нет — пробую живой кэш Grok x_keyword_search")
+        field, posts, tag = fetch_via_live_cache(tick)
+        self.last_channel = f"grok-tools-{tag}"
+        _log(
+            f"t={tick} cache ok: {field.dominant()} I={field.intensity:.2f} "
+            f"постов={len(posts)} {field.source_label}"
+        )
+        return field
+
+
+def probe_real_x() -> dict:
+    """Короткий самотест каналов. Не запускает симуляцию."""
+    report = {
+        "api_key_present": bool(resolve_xai_api_key()),
+        "cache_exists": LIVE_CACHE_PATH.exists(),
+        "api_error": None,
+        "api_field": None,
+        "cache_field": None,
+    }
+    key = resolve_xai_api_key()
+    if key:
+        try:
+            field, posts = fetch_via_xai_api(0, key)
+            report["api_field"] = field.to_dict()
+            report["api_posts"] = len(posts)
+            _log("probe: API работает")
+        except Exception as exc:
+            report["api_error"] = f"{type(exc).__name__}: {exc}"
+            _log(f"probe: API ошибка — {report['api_error']}")
+    else:
+        report["api_error"] = "XAI_API_KEY отсутствует в окружении и .env"
+        _log("probe: " + report["api_error"])
+    try:
+        field, posts, tag = fetch_via_live_cache(0)
+        report["cache_field"] = field.to_dict()
+        report["cache_posts"] = len(posts)
+        report["cache_tag"] = tag
+        _log(f"probe: кэш {tag} доминанта={field.dominant()} I={field.intensity:.2f}")
+    except Exception as exc:
+        report["cache_error"] = f"{type(exc).__name__}: {exc}"
+        _log(f"probe: кэш недоступен — {report['cache_error']}")
+    return report
 
 
 def make_x_source(rng: np.random.Generator, real: bool = False) -> XDataSource:
     """Единая точка смены мок → live."""
     mock = MockXDataSource(rng)
     if real:
-        return RealXDataSource(fallback=mock)
+        source = RealXDataSource(fallback=mock)
+        source.enabled = True
+        return source
     return mock

@@ -57,7 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ticks", type=int, default=None, help="пакетный прогон N тиков")
     p.add_argument("--seed", type=int, default=config.DEFAULT_SEED)
     p.add_argument("--load", type=str, default=None)
-    p.add_argument("--real-x", action="store_true", help="пытаться использовать live X (пока fallback)")
+    p.add_argument("--real-x", action="store_true", help="живой X: xAI x_search или кэш Grok-инструментов")
+    p.add_argument("--probe-x", action="store_true", help="только проверить каналы X, без симуляции")
     p.add_argument("--headless", action="store_true", help="не открывать окна matplotlib")
     return p
 
@@ -66,6 +67,13 @@ def main(argv: list | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.headless or args.test:
         os.environ["EDM_HEADLESS"] = "1"
+
+    if args.probe_x:
+        from x_data import probe_real_x
+
+        report = probe_real_x()
+        print(json_probe(report))
+        return 0 if report.get("api_field") or report.get("cache_field") else 2
 
     if args.load:
         mv = load_state(args.load)
@@ -95,19 +103,28 @@ def run_batch(mv: Multiverse, n: int, dash_every: int = 20) -> int:
     return 0
 
 
+def json_probe(report: dict) -> str:
+    import json as _json
+
+    return _json.dumps(report, ensure_ascii=False, indent=2, default=str)
+
+
 def run_acceptance_test(mv: Multiverse) -> int:
     """
-    Обязательный прогон ТЗ: 80 тиков (в диапазоне 50–100),
-    полный консольный вывод, дашборды на ключевых кадрах.
+    Приёмочный прогон. С --real-x: 90 тиков и отчёт snapshots/real_x_report.txt.
     """
-    n = config.DEFAULT_TEST_TICKS
+    from x_data import RealXDataSource
+
+    live = isinstance(mv.x_source, RealXDataSource)
+    n = 90 if live else config.DEFAULT_TEST_TICKS
     print("=" * 88)
-    print(f"ПРИЁМОЧНЫЙ ПРОГОН  ·  {n} космических часов  ·  дефицит энергии  ·  mock X / 15 тиков")
+    mode = "ЖИВОЙ X" if live else "mock X"
+    print(f"ПРИЁМОЧНЫЙ ПРОГОН  ·  {n} космических часов  ·  дефицит энергии  ·  {mode} / 15 тиков")
     print("=" * 88)
     print_console_dashboard(mv)
     render_dashboard(mv, path=os.path.join(config.DASHBOARD_DIR, "test_t0000_start.png"))
 
-    checkpoints = {15, 30, 45, 60, 75, 90, 105, n}
+    checkpoints = {15, 30, 45, 60, 75, 90, n} if live else {15, 30, 45, 60, 75, 90, 105, n}
     for i in range(1, n + 1):
         mv.step()
         sm = mv.summary()
@@ -133,13 +150,79 @@ def run_acceptance_test(mv: Multiverse) -> int:
     print_console_dashboard(mv)
     final = render_dashboard(mv, path=os.path.join(config.DASHBOARD_DIR, "test_final.png"))
     state = save_state(mv, os.path.join(config.STATES_DIR, "test_final.json"))
-    energy_state = save_state(mv, os.path.join(config.STATES_DIR, "energy_deficit_t0120.json"))
     print(f"финальный дашборд: {final}")
     print(f"финальное состояние: {state}")
-    print(f"снимок дефицита: {energy_state}")
     print(f"ключевые моменты: {config.EVENTS_DIR}/")
-    _write_test_report(mv)
+    if live:
+        path = _write_real_x_report(mv)
+        print(f"отчёт живого X: {path}")
+    else:
+        energy_state = save_state(mv, os.path.join(config.STATES_DIR, "energy_deficit_t0120.json"))
+        print(f"снимок дефицита: {energy_state}")
+        _write_test_report(mv)
     return 0
+
+
+def _write_real_x_report(mv: Multiverse) -> str:
+    os.makedirs(config.SNAPSHOTS_DIR, exist_ok=True)
+    sm = mv.summary()
+    hist = sm.get("x_history") or getattr(mv.x_source, "history", [])
+    lines = [
+        "ОТЧЁТ ПРОГОНА: ЖИВОЙ X",
+        f"тики: {mv.tick}",
+        f"seed: {mv.seed}",
+        f"канал: {sm.get('x_channel')}",
+        f"живых: {sm['alive']}  рождений: {sm['births']}  смертей: {sm['deaths']}",
+        f"Ē={sm.get('avg_energy', 0):.1f}  племён={sm['tribes']}  цив={sm['civs']}  "
+        f"феноменов={sm['phenomena']}  коллапсов={sm['collapsed']}",
+        "",
+        "КАДРЫ X (каждые 15 тиков)",
+    ]
+    for item in hist:
+        emo = item.get("emotions") or {}
+        parts = " ".join(f"{config.EMOTION_RU.get(k, k)}={emo.get(k, 0):.2f}" for k in config.EMOTIONS)
+        lines.append(
+            f"  t={item.get('tick', 0):04d}  [{item.get('channel')}]  "
+            f"дом={config.EMOTION_RU.get(item.get('dominant'), item.get('dominant'))}  "
+            f"I={item.get('intensity', 0):.2f}  divine={item.get('divine')}  "
+            f"мемы={item.get('memes')}  тренды={item.get('trending')}"
+        )
+        lines.append(f"           {parts}")
+        lines.append(f"           {item.get('label')}")
+        if item.get("error"):
+            lines.append(f"           ошибка: {item['error']}")
+    lines.append("")
+    lines.append("ВЛИЯНИЕ НА ФИЗИКУ И АГЕНТОВ")
+    for ev in mv.log.events:
+        if ev.kind in {"x", "emotion", "law", "divine", "constant", "wormhole", "meme"}:
+            lines.append(ev.render())
+    lines.append("")
+    lines.append("EMERGENT / PARALLEL")
+    parallels = [rec for rec in mv.detector.seen.values() if rec.name.startswith("parallel:")]
+    if parallels:
+        for rec in parallels:
+            lines.append(f"  ✦ t={rec.first_tick:04d} {rec.name}: {rec.detail}")
+    else:
+        lines.append("  параллельных схождений за этот прогон не зафиксировано")
+    if mv.detector.seen:
+        lines.append("")
+        for rec in mv.detector.seen.values():
+            lines.append(f"  ✦ t={rec.first_tick:04d} {rec.name}: {rec.detail}")
+    lines.append("")
+    lines.append("ПУЗЫРИ")
+    for st in sm["bubbles"]:
+        lines.append(
+            f"  {st['name']}: живых={st['alive']} роды={st['births']} смерти={st['dead']} "
+            f"Ē={st['avg_energy']:.1f} плем={st['tribes']} цив={st['civs']}"
+        )
+    lines.append("")
+    lines.append("ПОЛНЫЙ ЛОГ")
+    for ev in mv.log.events:
+        lines.append(ev.render())
+    path = os.path.join(config.SNAPSHOTS_DIR, "real_x_report.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
 
 
 def _write_test_report(mv: Multiverse) -> None:

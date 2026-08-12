@@ -785,7 +785,13 @@ class Multiverse:
         self.log = EventLog()
         self.detector = EmergentDetector()
         self.last_field = EmotionField()
-        self.log.add(0, "boot", f"мультивселенная зажглась, seed={seed}, пузырей={config.NUM_BUBBLES}")
+        self.real_x = bool(real_x)
+        channel = type(self.x_source).__name__
+        self.log.add(
+            0,
+            "boot",
+            f"мультивселенная зажглась, seed={seed}, пузырей={config.NUM_BUBBLES}, X={channel}",
+        )
         self._ingest_x(initial=True)
 
     def active_wormholes(self) -> List[Wormhole]:
@@ -972,6 +978,9 @@ class Multiverse:
             "death_causes": causes,
             "field": self.last_field.to_dict(),
             "bubbles": [b.stats() for b in self.bubbles],
+            "real_x": getattr(self, "real_x", False),
+            "x_channel": getattr(self.x_source, "last_channel", type(self.x_source).__name__),
+            "x_history": list(getattr(self.x_source, "history", [])),
         }
 
     def to_dict(self) -> dict:
@@ -985,6 +994,7 @@ class Multiverse:
             "log": self.log.to_dict(),
             "detector": self.detector.to_dict(),
             "last_field": self.last_field.to_dict(),
+            "real_x": getattr(self, "real_x", False),
         }
 
     @classmethod
@@ -995,7 +1005,8 @@ class Multiverse:
         mv.tick = data.get("tick", 0)
         mv.time_scale = data.get("time_scale", 1)
         mv.frozen = data.get("frozen", False)
-        mv.x_source = make_x_source(mv.rng, real=False)
+        mv.real_x = data.get("real_x", False)
+        mv.x_source = make_x_source(mv.rng, real=mv.real_x)
         mv.bubbles = [Bubble.from_dict(b, mv.rng) for b in data.get("bubbles", [])]
         mv.wormholes = [Wormhole.from_dict(w) for w in data.get("wormholes", [])]
         mv.log = EventLog.from_dict(data.get("log", {}))
