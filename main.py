@@ -53,7 +53,7 @@ HELP = """
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Живая мультивселенная Grok")
-    p.add_argument("--test", action="store_true", help="прогон 80 тиков с отчётом")
+    p.add_argument("--test", action="store_true", help="прогон 120 тиков с отчётом")
     p.add_argument("--ticks", type=int, default=None, help="пакетный прогон N тиков")
     p.add_argument("--seed", type=int, default=config.DEFAULT_SEED)
     p.add_argument("--load", type=str, default=None)
@@ -102,20 +102,20 @@ def run_acceptance_test(mv: Multiverse) -> int:
     """
     n = config.DEFAULT_TEST_TICKS
     print("=" * 88)
-    print("ПРИЁМОЧНЫЙ ПРОГОН  ·  80 космических часов  ·  mock X каждые 15 тиков")
+    print(f"ПРИЁМОЧНЫЙ ПРОГОН  ·  {n} космических часов  ·  дефицит энергии  ·  mock X / 15 тиков")
     print("=" * 88)
     print_console_dashboard(mv)
     render_dashboard(mv, path=os.path.join(config.DASHBOARD_DIR, "test_t0000_start.png"))
 
-    checkpoints = {15, 30, 45, 60, 75, n}
+    checkpoints = {15, 30, 45, 60, 75, 90, 105, n}
     for i in range(1, n + 1):
         mv.step()
-        # Каждый тик — краткая строка, чтобы в логе было видно жизнь системы.
         sm = mv.summary()
         field = mv.last_field
         print(
             f"t={mv.tick:03d}  alive={sm['alive']:02d}  birth={sm['births']:02d}  "
-            f"death={sm['deaths']:02d}  tribes={sm['tribes']}  civs={sm['civs']}  "
+            f"death={sm['deaths']:02d}  Ē={sm['avg_energy']:5.1f}  "
+            f"tribes={sm['tribes']}  civs={sm['civs']}  "
             f"WH={sm['wormholes']}  phen={sm['phenomena']}  "
             f"X={config.EMOTION_RU[field.dominant()]}:{field.intensity:.2f}"
         )
@@ -133,8 +133,10 @@ def run_acceptance_test(mv: Multiverse) -> int:
     print_console_dashboard(mv)
     final = render_dashboard(mv, path=os.path.join(config.DASHBOARD_DIR, "test_final.png"))
     state = save_state(mv, os.path.join(config.STATES_DIR, "test_final.json"))
+    energy_state = save_state(mv, os.path.join(config.STATES_DIR, "energy_deficit_t0120.json"))
     print(f"финальный дашборд: {final}")
     print(f"финальное состояние: {state}")
+    print(f"снимок дефицита: {energy_state}")
     print(f"ключевые моменты: {config.EVENTS_DIR}/")
     _write_test_report(mv)
     return 0
@@ -142,37 +144,59 @@ def run_acceptance_test(mv: Multiverse) -> int:
 
 def _write_test_report(mv: Multiverse) -> None:
     os.makedirs(config.SNAPSHOTS_DIR, exist_ok=True)
-    path = os.path.join(config.SNAPSHOTS_DIR, "test_report.txt")
     sm = mv.summary()
+    causes = sm.get("death_causes", {})
+    cause_txt = ", ".join(f"{k}={v}" for k, v in causes.items() if v) or "нет"
     lines = [
-        "ОТЧЁТ ПРИЁМОЧНОГО ПРОГОНА",
+        "ОТЧЁТ ПРОГОНА: ЖЁСТКИЙ ДЕФИЦИТ ЭНЕРГИИ И СМЕРТЬ",
         f"тики: {mv.tick}",
         f"seed: {mv.seed}",
         f"живых: {sm['alive']}  рождений: {sm['births']}  смертей: {sm['deaths']}",
-        f"племён: {sm['tribes']}  цивилизаций: {sm['civs']}",
-        f"феноменов: {sm['phenomena']}  коллапсов: {sm['collapsed']}",
+        f"средняя энергия: {sm.get('avg_energy', 0):.1f}  минимум: {sm.get('min_energy', 0):.1f}",
+        f"племён: {sm['tribes']}  цивилизаций: {sm['civs']}  коллапсов: {sm['collapsed']}",
+        f"феноменов: {sm['phenomena']}  туш на поле: {sm.get('carcasses', 0)}",
+        f"причины смертей: {cause_txt}",
+        "",
+        "СРАВНЕНИЕ С ПРОГОНОМ БЕЗ ДЕФИЦИТА (80 тиков, seed=42)",
+        "  было: живых=43  рождений=8  смертей=0  племён=4  цив=0  феноменов=10  Ē≈110–144",
+        f"  стало: живых={sm['alive']}  рождений={sm['births']}  смертей={sm['deaths']}  "
+        f"племён={sm['tribes']}  цив={sm['civs']}  феноменов={sm['phenomena']}  "
+        f"Ē={sm.get('avg_energy', 0):.1f}",
+        "  параллельное доминирование в том прогоне: да (Туманность + Пульсар, t=69)",
         "",
         "ПУЗЫРИ",
     ]
     for st in sm["bubbles"]:
+        local_causes = ", ".join(f"{k}={v}" for k, v in st.get("death_causes", {}).items() if v) or "—"
         lines.append(
             f"  {st['name']}: живых={st['alive']} роды={st['births']} смерти={st['dead']} "
-            f"племена={st['tribes']} цив={st['civs']} арт={st['artifacts']} ген={st['generation_max']}"
+            f"Ē={st['avg_energy']:.1f} плем={st['tribes']} цив={st['civs']} "
+            f"арт={st['artifacts']} туш={st.get('carcasses', 0)} ген={st['generation_max']} "
+            f"[{local_causes}]"
         )
     lines.append("")
     lines.append("EMERGENT")
     if mv.detector.seen:
         for rec in mv.detector.seen.values():
-            lines.append(f"  ✦ {rec.name}: {rec.detail}")
+            lines.append(f"  ✦ t={rec.first_tick:04d} {rec.name}: {rec.detail}")
     else:
         lines.append("  (детектор не зафиксировал устойчивый феномен за этот прогон)")
+    lines.append("")
+    lines.append("КЛЮЧЕВЫЕ СМЕРТИ / РАСПАДЫ")
+    key_kinds = {"death", "shatter", "collapse", "civilization", "phenomenon", "birth", "wormhole"}
+    for ev in mv.log.events:
+        if ev.kind in key_kinds or ev.emergent:
+            lines.append(ev.render())
     lines.append("")
     lines.append("ПОЛНЫЙ ЛОГ")
     for ev in mv.log.events:
         lines.append(ev.render())
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
-    print(f"текстовый отчёт: {path}")
+    text = "\n".join(lines) + "\n"
+    for name in ("test_report.txt", "energy_deficit_report.txt"):
+        path = os.path.join(config.SNAPSHOTS_DIR, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"текстовый отчёт: {path}")
 
 
 def repl(mv: Multiverse) -> int:

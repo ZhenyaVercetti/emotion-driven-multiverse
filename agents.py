@@ -82,6 +82,8 @@ class Agent:
     artifacts_made: int = 0
     traveled_wormhole: bool = False
     origin_bubble: int = 0
+    last_harm: Optional[str] = None
+    death_reason: Optional[str] = None
 
     def remember(self, tick: int, kind: str, text: str) -> None:
         self.memory.append(MemoryEvent(tick, kind, text))
@@ -116,16 +118,17 @@ class Agent:
 
     def step_metabolism(self, physics: PhysicsState) -> None:
         speed = math.hypot(self.vx, self.vy)
-        cost = config.IDLE_COST + config.MOVE_COST * speed
-        income = ambient_energy(physics)
-        # Исследователи тратят больше, творцы чуть экономят в покое.
+        cost = config.BASE_METABOLISM + config.MOVE_COST * speed
+        # Исследователи платят за путь, творцы в покое чуть дешевле дышат.
         if self.goal == "exploration":
-            cost *= 1.12
-        elif self.goal == "creativity" and speed < 0.25:
-            cost *= 0.72
-            income += 0.12
+            cost *= 1.22
+        elif self.goal == "dominance":
+            cost *= 1.08
+        elif self.goal == "creativity" and speed < 0.22:
+            cost *= 0.82
+        income = ambient_energy(physics)
         self.energy += income - cost
-        self.energy = max(-5.0, min(config.AGENT_MAX_ENERGY, self.energy))
+        self.energy = max(0.0, min(config.AGENT_MAX_ENERGY, self.energy))
         self.age += 1
         if self.meme_ttl > 0:
             self.meme_ttl -= 1
@@ -133,11 +136,13 @@ class Agent:
                 self.infected_meme = None
 
     def can_reproduce(self, tick: int) -> bool:
+        leftover = self.energy - config.REPRODUCE_COST
         return (
             self.alive
             and self.energy >= config.REPRODUCE_ENERGY
+            and leftover >= config.REPRODUCE_RESERVE
             and self.age >= config.MIN_REPRODUCE_AGE
-            and tick - self.last_repro_tick >= 10
+            and tick - self.last_repro_tick >= config.REPRODUCE_COOLDOWN
         )
 
     def to_dict(self) -> dict:
@@ -165,6 +170,8 @@ class Agent:
             "artifacts_made": self.artifacts_made,
             "traveled_wormhole": self.traveled_wormhole,
             "origin_bubble": self.origin_bubble,
+            "last_harm": self.last_harm,
+            "death_reason": self.death_reason,
         }
 
     @classmethod
@@ -198,6 +205,8 @@ class Agent:
             artifacts_made=data.get("artifacts_made", 0),
             traveled_wormhole=data.get("traveled_wormhole", False),
             origin_bubble=data.get("origin_bubble", data["bubble_id"]),
+            last_harm=data.get("last_harm"),
+            death_reason=data.get("death_reason"),
         )
 
 
@@ -231,6 +240,74 @@ class Artifact:
         return cls(**data)
 
 
+@dataclass
+class Spring:
+    """Природный источник энергии. Не артефакт и не цивилизация."""
+
+    x: float
+    y: float
+    power: float = 1.0
+
+    def to_dict(self) -> dict:
+        return {"x": self.x, "y": self.y, "power": self.power}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Spring":
+        return cls(**data)
+
+
+@dataclass
+class Carcass:
+    """Остаток агента: свободная энергия, которую можно подобрать."""
+
+    carcass_id: str
+    x: float
+    y: float
+    energy: float
+    ttl: int
+    cause: str
+    agent_id: str
+
+    def to_dict(self) -> dict:
+        return {
+            "carcass_id": self.carcass_id,
+            "x": self.x,
+            "y": self.y,
+            "energy": self.energy,
+            "ttl": self.ttl,
+            "cause": self.cause,
+            "agent_id": self.agent_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Carcass":
+        return cls(**data)
+
+
+@dataclass
+class DeathRecord:
+    tick: int
+    agent_id: str
+    reason: str
+    goal: str
+    tribe_id: Optional[str]
+    energy_released: float
+
+    def to_dict(self) -> dict:
+        return {
+            "tick": self.tick,
+            "agent_id": self.agent_id,
+            "reason": self.reason,
+            "goal": self.goal,
+            "tribe_id": self.tribe_id,
+            "energy_released": self.energy_released,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "DeathRecord":
+        return cls(**data)
+
+
 class Behavior:
     """Локальные желания агента → ускорение. Никаких скриптов цивилизаций."""
 
@@ -243,6 +320,8 @@ class Behavior:
         artifacts: Sequence[Artifact],
         wormhole_mouths: Sequence[Tuple[float, float]],
         rng: np.random.Generator,
+        carcasses: Sequence[Carcass] = (),
+        springs: Sequence[Spring] = (),
     ) -> Tuple[float, float]:
         ax = 0.0
         ay = 0.0
@@ -266,14 +345,22 @@ class Behavior:
                 ax += (dx / dist) * pull
                 ay += (dy / dist) * pull
 
-        # --- цели ---
-        if agent.goal == "survival":
-            ax, ay = _steer_survival(agent, others, artifacts, ax, ay)
-        elif agent.goal == "exploration":
+        # Голод перебивает дальние цели: агент идёт к пище, а не к горизонту.
+        hungry = agent.energy < config.HUNGER_THRESHOLD
+        starving = agent.energy < config.STARVE_THRESHOLD
+        effective = agent.goal
+        if starving or (hungry and agent.goal == "exploration"):
+            effective = "survival"
+        elif hungry and agent.goal == "creativity":
+            effective = "survival"
+
+        if effective == "survival":
+            ax, ay = _steer_survival(agent, others, artifacts, carcasses, springs, ax, ay)
+        elif effective == "exploration":
             ax, ay = _steer_exploration(agent, physics, wormhole_mouths, ax, ay)
-        elif agent.goal == "dominance":
+        elif effective == "dominance":
             ax, ay = _steer_dominance(agent, others, ax, ay)
-        elif agent.goal == "creativity":
+        elif effective == "creativity":
             ax, ay = _steer_creativity(agent, others, artifacts, ax, ay)
 
         # --- субъективные эмоции как силы ---
@@ -340,32 +427,56 @@ def _steer_survival(
     agent: Agent,
     others: Sequence[Agent],
     artifacts: Sequence[Artifact],
+    carcasses: Sequence[Carcass],
+    springs: Sequence[Spring],
     ax: float,
     ay: float,
 ) -> Tuple[float, float]:
-    # К артефактам-колодцам и к более сытым союзникам, прочь от голодных доминаторов.
-    for art in artifacts:
-        dx, dy = art.x - agent.x, art.y - agent.y
+    # К еде: туша > скважина > артефакт.
+    best_food = None
+    best_score = 0.0
+    for body in carcasses:
+        if body.energy <= 0.4:
+            continue
+        dist = math.hypot(body.x - agent.x, body.y - agent.y) + 1e-6
+        score = body.energy / dist
+        if score > best_score:
+            best_score = score
+            best_food = (body.x, body.y, 0.28)
+    for spring in springs:
+        dist = math.hypot(spring.x - agent.x, spring.y - agent.y) + 1e-6
+        score = (2.4 * spring.power) / dist
+        if score > best_score:
+            best_score = score
+            best_food = (spring.x, spring.y, 0.22)
+    if best_food is None:
+        for art in artifacts:
+            dist = math.hypot(art.x - agent.x, art.y - agent.y) + 1e-6
+            if dist < 20:
+                score = art.power / dist
+                if score > best_score:
+                    best_score = score
+                    best_food = (art.x, art.y, 0.16 * art.power)
+    if best_food is not None:
+        dx, dy = best_food[0] - agent.x, best_food[1] - agent.y
         dist = math.hypot(dx, dy) + 1e-6
-        if dist < 18:
-            ax += (dx / dist) * 0.12 * art.power
-            ay += (dy / dist) * 0.12 * art.power
+        ax += (dx / dist) * best_food[2]
+        ay += (dy / dist) * best_food[2]
     for other in others:
         if not other.alive or other.agent_id == agent.agent_id:
             continue
         dx, dy = other.x - agent.x, other.y - agent.y
         dist = math.hypot(dx, dy) + 1e-6
         if other.goal == "dominance" and other.energy > agent.energy and dist < 14:
-            ax -= (dx / dist) * 0.16
-            ay -= (dy / dist) * 0.16
-        elif other.goal == "survival" and dist < 12 and agent.energy < 70:
-            ax += (dx / dist) * 0.06
-            ay += (dy / dist) * 0.06
-    # Если голодно — ближе к центру, там обычно спокойнее.
-    if agent.energy < 45:
+            ax -= (dx / dist) * 0.18
+            ay -= (dy / dist) * 0.18
+        elif other.tribe_id and other.tribe_id == agent.tribe_id and dist < 12:
+            ax += (dx / dist) * 0.07
+            ay += (dy / dist) * 0.07
+    if agent.energy < config.STARVE_THRESHOLD:
         r = math.hypot(agent.x, agent.y) + 1e-6
-        ax -= (agent.x / r) * 0.08
-        ay -= (agent.y / r) * 0.08
+        ax -= (agent.x / r) * 0.06
+        ay -= (agent.y / r) * 0.06
     return ax, ay
 
 
@@ -411,11 +522,12 @@ def _steer_dominance(agent: Agent, others: Sequence[Agent], ax: float, ay: float
         dist = math.hypot(dx, dy) + 1e-6
         ax += (dx / dist) * 0.18
         ay += (dy / dist) * 0.18
-        # Близкий контакт: отъём энергии (не «война», а локальный обмен).
-        if dist < 2.4:
-            steal = min(1.6, target.energy * 0.03)
-            target.energy -= steal
-            agent.energy = min(config.AGENT_MAX_ENERGY, agent.energy + steal * 0.85)
+        if dist < config.HUNT_RANGE:
+            steal = min(config.HUNT_STEAL, target.energy)
+            target.energy = max(0.0, target.energy - steal)
+            target.last_harm = "охота"
+            gained = steal * config.HUNT_EFFICIENCY
+            agent.energy = min(config.AGENT_MAX_ENERGY, agent.energy + gained - config.HUNT_COST)
     return ax, ay
 
 
@@ -454,11 +566,13 @@ def spawn_agent(
     generation: int = 0,
     parents: Tuple[str, ...] = (),
     genome: Optional[Dict[str, float]] = None,
-    energy: float = config.AGENT_START_ENERGY,
+    energy: Optional[float] = None,
 ) -> Agent:
     ang = float(rng.uniform(0.0, 2.0 * math.pi))
     rad = float(rng.uniform(0.15, 0.72) * radius)
     chosen_goal = goal or str(rng.choice(config.GOALS))
+    if energy is None:
+        energy = float(rng.uniform(config.AGENT_START_ENERGY_MIN, config.AGENT_START_ENERGY_MAX))
     agent = Agent(
         agent_id=_new_id("A"),
         bubble_id=bubble_id,

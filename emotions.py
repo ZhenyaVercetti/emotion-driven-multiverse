@@ -130,7 +130,12 @@ def apply_emotions_to_physics(
     physics.dark_energy = 0.22 * fear
     physics.chaos = 0.55 * anger
     physics.repulsion_field = 0.28 * disgust
-    physics.energy_bias = 0.70 * joy - 0.25 * fear - 0.20 * disgust
+    # Радость — небольшой паёк, страх и отвращение ускоряют голод.
+    physics.energy_bias = (
+        config.JOY_INCOME_SCALE * joy
+        - config.FEAR_TAX_SCALE * fear
+        - config.DISGUST_TAX_SCALE * disgust
+    )
     physics.c = config.BASE_C * (1.0 + 0.18 * joy - 0.10 * fear + 0.08 * surprise)
 
     # Радиус меняется плавно, не скачком.

@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 import config
-from agents import Agent, Artifact, Behavior, spawn_agent, try_reproduce
+from agents import Agent, Artifact, Behavior, Carcass, DeathRecord, Spring, spawn_agent, try_reproduce
 from emotions import EmotionField, apply_emotions_to_physics, explosion_kicks, maybe_spawn_temp_law
 from events import EmergentDetector, EventLog
 from physics import Integrator, Particle, PhysicsState, local_overload
@@ -109,9 +109,16 @@ class SocialGraph:
         self.bonds: Dict[Tuple[str, str], int] = {}
         self.known: Dict[str, Tribe] = {}
 
-    def observe(self, agents: Sequence[Agent], tick: int, artifacts: Sequence[Artifact]) -> List[str]:
+    def observe(
+        self,
+        agents: Sequence[Agent],
+        tick: int,
+        artifacts: Sequence[Artifact],
+        recently_dead: Optional[Sequence[str]] = None,
+    ) -> List[str]:
         notes: List[str] = []
         alive = [a for a in agents if a.alive]
+        dead_ids = set(recently_dead or ())
         # Обновляем пары.
         seen_pairs = set()
         for i, a in enumerate(alive):
@@ -197,6 +204,19 @@ class SocialGraph:
                     f"(возраст {matched.age}, размер {len(comp)}, артефакты={len(artifacts)})"
                 )
 
+        for tribe in self.known.values():
+            if tribe.tribe_id in still:
+                continue
+            lost = [mid for mid in tribe.member_ids if mid in dead_ids]
+            kind = "цивилизация" if tribe.is_civilization else "племя"
+            verb = "распалась" if kind == "цивилизация" else "распалось"
+            if lost:
+                notes.append(
+                    f"{kind} {tribe.name} {verb} после гибели {len(lost)} членов"
+                )
+            else:
+                notes.append(f"{kind} {tribe.name} {verb} (члены разошлись)")
+
         self.known = still
         # Чистим мёртвые связи.
         self.bonds = {
@@ -250,12 +270,28 @@ class Bubble:
         self.agents: List[Agent] = []
         self.particles: List[Particle] = []
         self.artifacts: List[Artifact] = []
+        self.carcasses: List[Carcass] = []
+        self.springs: List[Spring] = []
         self.social = SocialGraph()
         self.field = EmotionField()
         self.collapsed = False
         self.deaths = 0
         self.births = 0
+        self.death_causes: Dict[str, int] = {k: 0 for k in config.DEATH_REASONS}
+        self.death_log: List[DeathRecord] = []
+        self._seed_spring(rng)
         self._seed_agents(rng)
+
+    def _seed_spring(self, rng: np.random.Generator) -> None:
+        ang = float(rng.uniform(0.0, 2.0 * math.pi))
+        rad = float(rng.uniform(0.12, 0.38) * self.physics.radius)
+        self.springs = [
+            Spring(
+                x=math.cos(ang) * rad,
+                y=math.sin(ang) * rad,
+                power=config.SPRING_POWER,
+            )
+        ]
 
     def _seed_agents(self, rng: np.random.Generator) -> None:
         # Ровно 5 агентов, по возможности разные цели — чтобы старт не был одноцветным.
@@ -311,7 +347,7 @@ class Bubble:
             ax, ay = float(gax[i]), float(gay[i])
             bx, by = Behavior.desired_accel(
                 agent, alive, self.physics, self.field.as_dict(),
-                self.artifacts, mouths, rng,
+                self.artifacts, mouths, rng, self.carcasses, self.springs,
             )
             ax += bx
             ay += by
@@ -338,10 +374,16 @@ class Bubble:
             )
             agent.step_metabolism(self.physics)
             agent.mark_visit()
+            self._sip_environment(agent)
 
             overload = local_overload(ax, ay)
-            if agent.energy <= config.DEATH_ENERGY or overload > config.CRUSH_GRAVITY:
-                self._kill(agent, tick, log, "перегрузка" if overload > config.CRUSH_GRAVITY else "истощение")
+            if overload > config.CRUSH_GRAVITY:
+                self._kill(agent, tick, log, "перегрузка")
+            elif agent.energy <= config.DEATH_ENERGY:
+                reason = "охота" if agent.last_harm == "охота" else "истощение"
+                self._kill(agent, tick, log, reason)
+            else:
+                agent.last_harm = None
 
         # Гневные разрывы пространства: шанс мгновенно потерять агента на периферии.
         if self.physics.chaos > 0.35 and rng.random() < 0.04 * self.physics.chaos:
@@ -375,11 +417,14 @@ class Bubble:
         for agent in self.alive_agents():
             if agent.goal != "creativity":
                 continue
-            if agent.energy < 90 or math.hypot(agent.vx, agent.vy) > 0.35:
+            if agent.energy < config.ARTIFACT_MIN_ENERGY or math.hypot(agent.vx, agent.vy) > 0.35:
                 continue
-            if rng.random() > 0.08:
+            if rng.random() > 0.07:
                 continue
             if len(self.artifacts) >= 10:
+                continue
+            leftover = agent.energy - config.ARTIFACT_COST
+            if leftover < config.STARVE_THRESHOLD:
                 continue
             art = Artifact(
                 artifact_id=_sid("R"),
@@ -392,16 +437,17 @@ class Bubble:
             )
             self.artifacts.append(art)
             agent.artifacts_made += 1
-            agent.energy -= 12
+            agent.energy = leftover
             agent.remember(tick, "artifact", f"создал {art.kind} {art.artifact_id}")
-            log.add(tick, "artifact", f"{agent.agent_id} создал артефакт {art.kind}", self.name)
-            # Артефакт-колодец слегка лечит энтропию.
+            log.add(tick, "artifact", f"{agent.agent_id} создал артефакт {art.kind} (−{config.ARTIFACT_COST:.0f}E)", self.name)
             if art.kind == "well":
                 self.physics.entropy = max(0.0, self.physics.entropy - 0.015 * art.power)
 
         self.artifacts = [art for art in self.artifacts if art.ttl > 0]
         for art in self.artifacts:
             art.ttl -= 1
+
+        self._age_carcasses()
 
         # --- частицы удивления ---
         self._step_particles()
@@ -421,9 +467,16 @@ class Bubble:
                     break
 
         # --- социум ---
-        for note in self.social.observe(self.agents, tick, self.artifacts):
-            kind = "civilization" if "цивилизац" in note else "tribe"
-            log.add(tick, kind, note, self.name, emergent=(kind == "civilization"))
+        just_dead = [rec.agent_id for rec in self.death_log if rec.tick == tick]
+        for note in self.social.observe(self.agents, tick, self.artifacts, just_dead):
+            if "стало цивилизацией" in note:
+                kind = "civilization"
+            elif "распал" in note:
+                kind = "shatter"
+            else:
+                kind = "tribe"
+            emergent = kind in {"civilization", "shatter"} and "гибели" in note or kind == "civilization"
+            log.add(tick, kind, note, self.name, emergent=bool(emergent))
 
         if not self.alive_agents() and not self.collapsed:
             self.collapsed = True
@@ -523,7 +576,7 @@ class Bubble:
         if not alive:
             return
         chosen = alive[int(rng.integers(0, len(alive)))]
-        chosen.energy = min(config.AGENT_MAX_ENERGY, chosen.energy + 40)
+        chosen.energy = min(config.AGENT_MAX_ENERGY, chosen.energy + 22)
         # Скачок «интеллекта»: расширяем память мета-событием и чуть сдвигаем геном к удивлению.
         chosen.remember(tick, "divine", reason)
         chosen.genome["surprise"] = chosen.genome.get("surprise", 0.2) + 0.12
@@ -547,14 +600,90 @@ class Bubble:
             self.name,
         )
 
+    def _sip_environment(self, agent: Agent) -> None:
+        """Приток от скважины, артефактов, туш и соседства соплеменников."""
+        for spring in self.springs:
+            if math.hypot(spring.x - agent.x, spring.y - agent.y) <= config.SPRING_RADIUS:
+                agent.energy = min(
+                    config.AGENT_MAX_ENERGY,
+                    agent.energy + config.SPRING_SIP * spring.power,
+                )
+                break
+        for art in self.artifacts:
+            if math.hypot(art.x - agent.x, art.y - agent.y) <= config.ARTIFACT_SIP_RADIUS:
+                scale = 1.25 if art.kind == "well" else 1.0
+                if art.kind == "relic":
+                    scale = 1.45
+                agent.energy = min(
+                    config.AGENT_MAX_ENERGY,
+                    agent.energy + config.ARTIFACT_SIP * art.power * scale,
+                )
+                break
+        for body in self.carcasses:
+            if body.energy <= 0.05:
+                continue
+            if math.hypot(body.x - agent.x, body.y - agent.y) <= config.CARCASS_RADIUS:
+                take = min(config.CARCASS_SIP, body.energy)
+                body.energy -= take
+                agent.energy = min(config.AGENT_MAX_ENERGY, agent.energy + take)
+                break
+        if agent.tribe_id:
+            kin = 0
+            for other in self.alive_agents():
+                if other.agent_id == agent.agent_id or other.tribe_id != agent.tribe_id:
+                    continue
+                if math.hypot(other.x - agent.x, other.y - agent.y) <= config.BOND_DISTANCE:
+                    kin += 1
+            if kin >= 2:
+                agent.energy = min(config.AGENT_MAX_ENERGY, agent.energy + config.TRIBE_HUDDLE_BONUS)
+
+    def _age_carcasses(self) -> None:
+        remain = []
+        for body in self.carcasses:
+            body.ttl -= 1
+            if body.ttl > 0 and body.energy > 0.05:
+                remain.append(body)
+        self.carcasses = remain[: config.MAX_CARCASSES_PER_BUBBLE]
+
     def _kill(self, agent: Agent, tick: int, log: EventLog, reason: str) -> None:
         if not agent.alive:
             return
+        released = config.CARCASS_ENERGY
         agent.alive = False
         agent.energy = 0.0
+        agent.death_reason = reason
         agent.remember(tick, "death", reason)
         self.deaths += 1
-        log.add(tick, "death", f"{agent.agent_id} погиб ({reason})", self.name)
+        self.death_causes[reason] = self.death_causes.get(reason, 0) + 1
+        self.death_log.append(
+            DeathRecord(
+                tick=tick,
+                agent_id=agent.agent_id,
+                reason=reason,
+                goal=agent.goal,
+                tribe_id=agent.tribe_id,
+                energy_released=released,
+            )
+        )
+        if len(self.carcasses) < config.MAX_CARCASSES_PER_BUBBLE:
+            self.carcasses.append(
+                Carcass(
+                    carcass_id=_sid("K"),
+                    x=agent.x,
+                    y=agent.y,
+                    energy=released,
+                    ttl=config.CARCASS_TTL,
+                    cause=reason,
+                    agent_id=agent.agent_id,
+                )
+            )
+        tribe_bit = f", племя {agent.tribe_id}" if agent.tribe_id else ""
+        log.add(
+            tick,
+            "death",
+            f"{agent.agent_id} погиб ({reason}, цель {config.GOAL_RU.get(agent.goal, agent.goal)}{tribe_bit}, +{released:.0f}E в среду)",
+            self.name,
+        )
 
     def receive_traveler(self, agent: Agent, tick: int, rng: np.random.Generator) -> None:
         agent.bubble_id = self.bubble_id
@@ -593,6 +722,10 @@ class Bubble:
             "goals": goals,
             "collapsed": self.collapsed,
             "generation_max": max((a.generation for a in alive), default=0),
+            "min_energy": float(min((a.energy for a in alive), default=0.0)),
+            "carcasses": len(self.carcasses),
+            "carcass_energy": float(sum(c.energy for c in self.carcasses)),
+            "death_causes": dict(self.death_causes),
         }
 
     def to_dict(self) -> dict:
@@ -604,11 +737,15 @@ class Bubble:
             "agents": [a.to_dict() for a in self.agents],
             "particles": [p.to_dict() for p in self.particles],
             "artifacts": [a.to_dict() for a in self.artifacts],
+            "carcasses": [c.to_dict() for c in self.carcasses],
+            "springs": [s.to_dict() for s in self.springs],
             "social": self.social.to_dict(),
             "field": self.field.to_dict(),
             "collapsed": self.collapsed,
             "deaths": self.deaths,
             "births": self.births,
+            "death_causes": dict(self.death_causes),
+            "death_log": [d.to_dict() for d in self.death_log],
         }
 
     @classmethod
@@ -621,11 +758,17 @@ class Bubble:
         bubble.agents = [Agent.from_dict(a) for a in data.get("agents", [])]
         bubble.particles = [Particle.from_dict(p) for p in data.get("particles", [])]
         bubble.artifacts = [Artifact.from_dict(a) for a in data.get("artifacts", [])]
+        bubble.carcasses = [Carcass.from_dict(c) for c in data.get("carcasses", [])]
+        bubble.springs = [Spring.from_dict(s) for s in data.get("springs", [])]
+        if not bubble.springs:
+            bubble.springs = [Spring(x=0.0, y=0.0, power=config.SPRING_POWER)]
         bubble.social = SocialGraph.from_dict(data.get("social", {}))
         bubble.field = EmotionField.from_dict(data.get("field", {}))
         bubble.collapsed = data.get("collapsed", False)
         bubble.deaths = data.get("deaths", 0)
         bubble.births = data.get("births", 0)
+        bubble.death_causes = dict(data.get("death_causes") or {k: 0 for k in config.DEATH_REASONS})
+        bubble.death_log = [DeathRecord.from_dict(d) for d in data.get("death_log", [])]
         return bubble
 
 
@@ -807,6 +950,11 @@ class Multiverse:
         return f"неизвестный тип события: {kind}"
 
     def summary(self) -> dict:
+        causes: Dict[str, int] = {k: 0 for k in config.DEATH_REASONS}
+        for bubble in self.bubbles:
+            for reason, n in bubble.death_causes.items():
+                causes[reason] = causes.get(reason, 0) + n
+        alive_e = [a.energy for b in self.bubbles for a in b.alive_agents()]
         return {
             "tick": self.tick,
             "hours": self.tick,
@@ -818,6 +966,10 @@ class Multiverse:
             "wormholes": len(self.active_wormholes()),
             "phenomena": len(self.detector.seen),
             "collapsed": sum(1 for b in self.bubbles if b.collapsed),
+            "avg_energy": float(np.mean(alive_e)) if alive_e else 0.0,
+            "min_energy": float(min(alive_e)) if alive_e else 0.0,
+            "carcasses": sum(len(b.carcasses) for b in self.bubbles),
+            "death_causes": causes,
             "field": self.last_field.to_dict(),
             "bubbles": [b.stats() for b in self.bubbles],
         }

@@ -88,7 +88,7 @@ def render_dashboard(mv: Multiverse, path: Optional[str] = None, show: bool = Fa
     fig.text(
         0.04, 0.925,
         "цели:  бирюза=выживание   синий=исследование   алый=доминирование   янтарь=творчество   "
-        "○ племя   ◇ цивилизация   ✦ туннель   * артефакт",
+        "○ племя   ◇ цивилизация   ✦ туннель   * артефакт   + скважина   × туша",
         color="#8b95a8", fontsize=8,
     )
 
@@ -135,8 +135,21 @@ def _draw_bubble(ax, mv: Multiverse, bubble) -> None:
             mouth = Circle((mx, my), config.WORMHOLE_MOUTH_RADIUS, fill=False, ec="#ff9f43", ls="--", lw=0.8)
             ax.add_patch(mouth)
 
+    for spring in bubble.springs:
+        well = Circle((spring.x, spring.y), config.SPRING_RADIUS, fill=True, fc="#1f6f5b", alpha=0.18, zorder=1)
+        rim = Circle((spring.x, spring.y), config.SPRING_RADIUS, fill=False, ec="#3dd6c6", lw=0.7, ls=":", zorder=1)
+        ax.add_patch(well)
+        ax.add_patch(rim)
+        ax.scatter([spring.x], [spring.y], s=36, marker="P", c="#3dd6c6", zorder=3, edgecolors="#0b1020", linewidths=0.4)
+
     for art in bubble.artifacts:
         ax.scatter([art.x], [art.y], s=28 + 40 * art.power, marker="*", c="#f8f0c8", zorder=4, alpha=0.9)
+
+    if bubble.carcasses:
+        cx = [c.x for c in bubble.carcasses]
+        cy = [c.y for c in bubble.carcasses]
+        cs = [12 + 2.2 * c.energy for c in bubble.carcasses]
+        ax.scatter(cx, cy, s=cs, marker="x", c="#c0894a", zorder=3, alpha=0.85, linewidths=1.1)
 
     for p in bubble.particles:
         ax.scatter([p.x], [p.y], s=8, c="#9be7ff", alpha=0.6, zorder=2)
@@ -168,7 +181,7 @@ def _draw_bubble(ax, mv: Multiverse, bubble) -> None:
     # Мини-подпись энтропии / G.
     ax.text(
         0.02, 0.04,
-        f"G={bubble.physics.effective_g():.2f}  S={bubble.physics.effective_entropy():.2f}",
+        f"G={bubble.physics.effective_g():.2f}  S={bubble.physics.effective_entropy():.2f}  †{bubble.deaths}",
         transform=ax.transAxes, color="#8b95a8", fontsize=7,
     )
 
@@ -196,8 +209,8 @@ def _draw_stats(ax, mv: Multiverse) -> None:
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.axis("off")
-    header = f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'смерти':>8}{'энерг':>8}{'плем':>6}{'цив':>5}{'арт':>5}{'ген':>5}  цели"
-    lines = [header, "-" * 92]
+    header = f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'смерти':>8}{'Ē':>7}{'Emin':>6}{'плем':>6}{'цив':>5}{'туш':>5}  цели"
+    lines = [header, "-" * 96]
     for st in (b.stats() for b in mv.bubbles):
         goals = st["goals"]
         gtxt = (
@@ -209,16 +222,20 @@ def _draw_stats(ax, mv: Multiverse) -> None:
         mark = " †" if st["collapsed"] else ""
         lines.append(
             f"{st['name']+mark:<14}{st['alive']:>6}{st['births']:>6}{st['dead']:>8}"
-            f"{st['avg_energy']:>8.1f}{st['tribes']:>6}{st['civs']:>5}{st['artifacts']:>5}"
-            f"{st['generation_max']:>5}  {gtxt}"
+            f"{st['avg_energy']:>7.1f}{st['min_energy']:>6.0f}{st['tribes']:>6}{st['civs']:>5}"
+            f"{st['carcasses']:>5}  {gtxt}"
         )
     sm = mv.summary()
+    causes = sm.get("death_causes", {})
+    cause_txt = "  ".join(f"{k}={v}" for k, v in causes.items() if v)
     lines.append("")
     lines.append(
         f"всего живых {sm['alive']}   рождений {sm['births']}   смертей {sm['deaths']}   "
-        f"племён {sm['tribes']}   цивилизаций {sm['civs']}   "
+        f"Ē={sm.get('avg_energy', 0):.1f}   племён {sm['tribes']}   цив {sm['civs']}   "
         f"туннелей {sm['wormholes']}   феноменов {sm['phenomena']}"
     )
+    if cause_txt:
+        lines.append(f"причины смертей: {cause_txt}")
     ax.text(0.01, 0.96, "\n".join(lines), va="top", ha="left", family="monospace", fontsize=8, color="#d5deea")
 
 
@@ -251,18 +268,22 @@ def print_console_dashboard(mv: Multiverse) -> None:
     print(f"  X: {field.source_label}   I={field.intensity:.2f}   доминанта={config.EMOTION_RU[field.dominant()]}")
     print(f"  тренды: {', '.join(field.trending)}   divine={field.divine}")
     print(bar)
-    print(f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'см.':>6}{'Ē':>7}{'G':>7}{'S':>7}{'r':>7}{'плем':>6}{'цив':>5}")
+    print(f"{'пузырь':<14}{'живы':>6}{'роды':>6}{'см.':>6}{'Ē':>7}{'Emin':>6}{'G':>7}{'S':>7}{'плем':>6}{'цив':>5}")
     for st in sm["bubbles"]:
         print(
             f"{st['name']:<14}{st['alive']:>6}{st['births']:>6}{st['dead']:>6}"
-            f"{st['avg_energy']:>7.1f}{st['g']:>7.2f}{st['entropy']:>7.2f}"
-            f"{st['radius']:>7.1f}{st['tribes']:>6}{st['civs']:>5}"
+            f"{st['avg_energy']:>7.1f}{st['min_energy']:>6.0f}{st['g']:>7.2f}{st['entropy']:>7.2f}"
+            f"{st['tribes']:>6}{st['civs']:>5}"
         )
     print("-" * 88)
+    causes = sm.get("death_causes", {})
+    cause_txt = ", ".join(f"{k}={v}" for k, v in causes.items() if v) or "нет"
     print(
         f"итого живых={sm['alive']}  рождений={sm['births']}  смертей={sm['deaths']}  "
+        f"Ē={sm.get('avg_energy', 0):.1f} (min {sm.get('min_energy', 0):.0f})  "
         f"туннелей={sm['wormholes']}  феноменов={sm['phenomena']}  коллапсов={sm['collapsed']}"
     )
+    print(f"причины смертей: {cause_txt}")
     print("-" * 88)
     print("последние события:")
     for ev in mv.log.recent(14):
