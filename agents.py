@@ -86,6 +86,7 @@ class Agent:
     last_harm: Optional[str] = None
     death_reason: Optional[str] = None
     culture: Culture = field(default_factory=Culture)
+    influenced_posts: List[dict] = field(default_factory=list)
 
     def remember(self, tick: int, kind: str, text: str) -> None:
         self.memory.append(MemoryEvent(tick, kind, text))
@@ -179,6 +180,7 @@ class Agent:
             "last_harm": self.last_harm,
             "death_reason": self.death_reason,
             "culture": self.culture.to_dict(),
+            "influenced_posts": list(self.influenced_posts),
         }
 
     @classmethod
@@ -215,6 +217,7 @@ class Agent:
             last_harm=data.get("last_harm"),
             death_reason=data.get("death_reason"),
             culture=Culture.from_dict(data.get("culture")),
+            influenced_posts=list(data.get("influenced_posts") or []),
         )
 
 
@@ -390,12 +393,18 @@ class Behavior:
         surprise = felt.get("surprise", 0.0)
         disgust = felt.get("disgust", 0.0)
 
-        ax += nx * joy * 0.22
-        ay += ny * joy * 0.22
-        ax -= nx * fear * 0.28
-        ay -= ny * fear * 0.28
-        ax += float(rng.normal(0.0, 0.18 * anger + 1e-6))
-        ay += float(rng.normal(0.0, 0.18 * anger + 1e-6))
+        ax += nx * joy * 0.42
+        ay += ny * joy * 0.42
+        # Страх: к центру и «замереть».
+        ax -= nx * fear * 0.55
+        ay -= ny * fear * 0.55
+        agent.vx *= max(0.55, 1.0 - 0.35 * fear)
+        agent.vy *= max(0.55, 1.0 - 0.35 * fear)
+        # Радость: разгон.
+        agent.vx *= 1.0 + 0.18 * joy
+        agent.vy *= 1.0 + 0.18 * joy
+        ax += float(rng.normal(0.0, 0.38 * anger + 1e-6))
+        ay += float(rng.normal(0.0, 0.38 * anger + 1e-6))
         ax += float(rng.normal(0.0, 0.12 * surprise + 1e-6))
         ay += float(rng.normal(0.0, 0.12 * surprise + 1e-6))
 

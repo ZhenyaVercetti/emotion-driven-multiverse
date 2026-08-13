@@ -63,6 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--headless", action="store_true", help="не открывать окна matplotlib")
     p.add_argument("--interactive", action="store_true", help="интерактивная карта Pygame")
     p.add_argument("--interactive-smoke", action="store_true", help="короткий pygame-тест без окна")
+    p.add_argument("--demo", action="store_true", help="демо-прогон пульта со скриншотами")
     return p
 
 
@@ -84,11 +85,16 @@ def main(argv: list | None = None) -> int:
     else:
         mv = Multiverse(seed=args.seed, real_x=args.real_x)
 
-    if args.interactive or args.interactive_smoke:
+    if args.interactive or args.interactive_smoke or args.demo:
         from interactive import run_interactive
 
         frames = 45 if args.interactive_smoke else 0
-        return run_interactive(mv, headless=args.interactive_smoke or args.headless, frames=frames)
+        return run_interactive(
+            mv,
+            headless=args.interactive_smoke or args.demo or args.headless,
+            frames=frames,
+            demo=args.demo,
+        )
     if args.test:
         return run_acceptance_test(mv)
     if args.ticks is not None:
