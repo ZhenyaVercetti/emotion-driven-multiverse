@@ -249,19 +249,23 @@ def _log(message: str) -> None:
 
 
 def classify_posts(posts: Iterable[dict], source_label: str) -> EmotionField:
-    """Тональность постов → EmotionField. Вес = log(1 + лайки + репосты)."""
+    """
+    Жёсткая тональность: каждый пост отдаёт вес своей доминанте.
+    Почти без усреднения «всего со всем».
+    """
     scores = {name: 0.0 for name in config.EMOTIONS}
-    weight_sum = 0.0
     trending: List[str] = []
     memes: List[Dict] = []
     divine = False
     divine_hits: List[str] = []
     seen_meme = set()
+    scored: List[dict] = []
 
     items = list(posts)
     if not items:
         raise ValueError("пустой набор постов — классифицировать нечего")
 
+    loudest = 0.0
     for post in items:
         text = str(post.get("text") or post.get("content") or "")
         low = text.lower()
@@ -272,12 +276,23 @@ def classify_posts(posts: Iterable[dict], source_label: str) -> EmotionField:
         for emotion, words in _LEXICON.items():
             local[emotion] = float(sum(low.count(word) for word in words))
         if sum(local.values()) <= 0:
-            local["surprise"] = 0.15
-            local["joy"] = 0.10
-        for name in config.EMOTIONS:
-            scores[name] += local[name] * weight
-        weight_sum += weight
-
+            local["surprise"] = 0.12
+        dominant = max(local, key=local.get)
+        # Пост целиком идёт в свою доминанту (жёсткая связь).
+        scores[dominant] += weight * (1.0 + local[dominant])
+        loudest = max(loudest, weight)
+        author = str(post.get("author") or post.get("user") or post.get("handle") or "x-user")
+        scored.append(
+            {
+                "text": text,
+                "author": author.lstrip("@"),
+                "likes": int(likes),
+                "reposts": int(reposts),
+                "emotion": dominant,
+                "weight": float(weight),
+                "url": str(post.get("url") or ""),
+            }
+        )
         for token in re.findall(r"[#@][\w_]+", text):
             if token not in trending:
                 trending.append(token)
@@ -293,16 +308,17 @@ def classify_posts(posts: Iterable[dict], source_label: str) -> EmotionField:
                 if keyword not in divine_hits:
                     divine_hits.append(keyword)
 
+    scored.sort(key=lambda p: -p["weight"])
     components = normalize_components(scores)
     peak = max(components.values()) if components else 0.2
-    # Интенсивность: насколько фон «острый» и насколько лента «громкая».
-    loud = min(1.0, np.log1p(weight_sum) / 8.0)
-    intensity = float(np.clip(0.28 + 0.55 * peak + 0.25 * loud, 0.18, 1.0))
+    # Пик в квадрате — доминанта ещё резче.
+    sharp = {k: v ** 1.65 for k, v in components.items()}
+    components = normalize_components(sharp)
+    peak = max(components.values())
+    intensity = float(np.clip(0.38 + 0.52 * peak + 0.08 * min(1.0, loudest / 8.0), 0.22, 1.0))
     if not trending:
         trending = [max(components, key=components.get)]
-    reason = ""
-    if divine:
-        reason = "упоминания " + ", ".join(divine_hits[:4])
+    reason = "упоминания " + ", ".join(divine_hits[:4]) if divine else ""
     return EmotionField(
         joy=components["joy"],
         fear=components["fear"],
@@ -315,6 +331,7 @@ def classify_posts(posts: Iterable[dict], source_label: str) -> EmotionField:
         viral_memes=memes[:3],
         divine=divine,
         divine_reason=reason,
+        posts=scored[:8],
     )
 
 

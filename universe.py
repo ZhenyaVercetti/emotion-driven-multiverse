@@ -18,6 +18,7 @@ import config
 from agents import Agent, Artifact, Behavior, Carcass, DeathRecord, Spring, spawn_agent, try_reproduce
 from culture import Culture, Relic, gather_tribe_culture
 from emotions import EmotionField, apply_emotions_to_physics, average_fields, explosion_kicks, maybe_spawn_temp_law, weather_divergence
+from story import StoryReel, narrate_event
 from events import EmergentDetector, EventLog
 from physics import Integrator, Particle, PhysicsState, local_overload
 from x_data import XDataSource, fetch_weather_pack, make_x_source
@@ -322,6 +323,7 @@ class Bubble:
         self.births = 0
         self.death_causes: Dict[str, int] = {k: 0 for k in config.DEATH_REASONS}
         self.death_log: List[DeathRecord] = []
+        self.pin_ttl: int = 0
         self._seed_spring(rng)
         self._seed_agents(rng)
 
@@ -544,7 +546,13 @@ class Bubble:
         return transfers
 
     def ingest_field(self, field: EmotionField, tick: int, rng: np.random.Generator, log: EventLog) -> None:
+        if self.pin_ttl > 0:
+            self.pin_ttl -= 1
+            log.add(tick, "pin", f"эмоция закреплена ещё на {self.pin_ttl} тиков", self.name)
+            return
         self.field = field
+        for agent in self.alive_agents():
+            agent.influenced_posts = list(field.posts[:5])
         notes = apply_emotions_to_physics(self.physics, field, self.flavor)
         for note in notes:
             log.add(tick, "emotion", note, self.name)
@@ -821,6 +829,7 @@ class Bubble:
             "collapsed": self.collapsed,
             "deaths": self.deaths,
             "births": self.births,
+            "pin_ttl": self.pin_ttl,
             "death_causes": dict(self.death_causes),
             "death_log": [d.to_dict() for d in self.death_log],
         }
@@ -845,6 +854,7 @@ class Bubble:
         bubble.collapsed = data.get("collapsed", False)
         bubble.deaths = data.get("deaths", 0)
         bubble.births = data.get("births", 0)
+        bubble.pin_ttl = data.get("pin_ttl", 0)
         bubble.death_causes = dict(data.get("death_causes") or {k: 0 for k in config.DEATH_REASONS})
         bubble.death_log = [DeathRecord.from_dict(d) for d in data.get("death_log", [])]
         return bubble
@@ -864,6 +874,7 @@ class Multiverse:
         self.detector = EmergentDetector()
         self.last_field = EmotionField()
         self.last_pack: Dict[int, EmotionField] = {}
+        self.story = StoryReel()
         self.real_x = bool(real_x)
         channel = type(self.x_source).__name__
         self.log.add(
@@ -916,9 +927,17 @@ class Multiverse:
                 src_bubble.name,
                 emergent=True,
             )
+            self.story.add(
+                self.tick,
+                f"{agent.agent_id} проваливается из {src_bubble.name} в {dst_bubble.name} сквозь червоточину.",
+                "wormhole",
+            )
 
         for rec in self.detector.observe(self):
             self.log.add(self.tick, "phenomenon", rec.detail, emergent=True)
+            line = narrate_event("phenomenon", rec.detail, None)
+            if line:
+                self.story.add(self.tick, line, "phenomenon")
 
     def run(self, n: int) -> None:
         for _ in range(n):
@@ -946,6 +965,7 @@ class Multiverse:
                 "x",
                 f"{label}: локальные ленты | разброс={weather_divergence(fields):.2f} | {mosaic}",
             )
+            self.story.ingest_pack(self.tick, pack)
         else:
             field = self.last_field
             self.log.add(
@@ -1057,6 +1077,91 @@ class Multiverse:
         )
         return wh
 
+    def inject_post(
+        self,
+        text: str,
+        bubble_ids: Optional[List[int]] = None,
+        force: float = 1.25,
+        author: str = "operator",
+    ) -> str:
+        from x_data import classify_posts
+
+        field = classify_posts([{"text": text, "author": author, "likes": 500, "reposts": 80}], "inject")
+        field.intensity = float(min(1.0, field.intensity * force))
+        targets = bubble_ids if bubble_ids is not None else [self._target_default()]
+        for bid in targets:
+            if 0 <= bid < len(self.bubbles):
+                self.bubbles[bid].pin_ttl = 0
+                self.bubbles[bid].ingest_field(field, self.tick, self.rng, self.log)
+        names = ", ".join(self.bubbles[i].name for i in targets if 0 <= i < 7)
+        line = (
+            f"Оператор вбрасывает пост @{author} в {names}: "
+            f"«{text[:70]}» → {config.EMOTION_RU[field.dominant()]} I={field.intensity:.2f}"
+        )
+        self.story.add(self.tick, line, "inject")
+        self.log.add(self.tick, "inject", line)
+        return line
+
+    def pin_emotion(self, bubble_id: int, ticks: int = 20) -> str:
+        bubble = self.bubbles[bubble_id]
+        bubble.pin_ttl = max(1, ticks)
+        line = f"{bubble.name}: эмоция «{config.EMOTION_RU[bubble.field.dominant()]}» закреплена на {ticks} тиков"
+        self.story.add(self.tick, line, "pin")
+        self.log.add(self.tick, "pin", line, bubble.name)
+        return line
+
+    def amplify_current(self, emotion: Optional[str] = None, factor: float = 2.0) -> str:
+        touched = []
+        for bubble in self.bubbles:
+            if bubble.collapsed:
+                continue
+            raw = bubble.field.as_dict()
+            key = emotion or bubble.field.dominant()
+            if key not in raw:
+                continue
+            raw[key] *= factor
+            from emotions import normalize_components
+
+            comp = normalize_components(raw)
+            for name, val in comp.items():
+                setattr(bubble.field, name, val)
+            bubble.field.intensity = min(1.0, bubble.field.intensity * (1.0 + 0.35 * factor))
+            bubble.ingest_field(bubble.field, self.tick, self.rng, self.log)
+            touched.append(f"{bubble.name}:{config.EMOTION_RU[key]}")
+        line = f"Усиление ×{factor:.1f}: " + ", ".join(touched)
+        self.story.add(self.tick, line, "amp")
+        return line
+
+    def clear_influence(self, bubble_id: Optional[int] = None) -> str:
+        calm = EmotionField(joy=0.2, fear=0.2, anger=0.2, surprise=0.2, disgust=0.2, intensity=0.25, source_label="очищено")
+        ids = [bubble_id] if bubble_id is not None else list(range(config.NUM_BUBBLES))
+        for bid in ids:
+            self.bubbles[bid].pin_ttl = 0
+            self.bubbles[bid].ingest_field(calm, self.tick, self.rng, self.log)
+        line = "Влияние X сброшено" + (f" в {self.bubbles[bubble_id].name}" if bubble_id is not None else " во всех пузырях")
+        self.story.add(self.tick, line, "clear")
+        return line
+
+    def sync_all(self, emotion: Optional[str] = None) -> str:
+        emo = emotion or self.last_field.dominant()
+        raw = {name: 0.06 for name in config.EMOTIONS}
+        raw[emo] = 0.76
+        field = EmotionField(
+            joy=raw["joy"], fear=raw["fear"], anger=raw["anger"],
+            surprise=raw["surprise"], disgust=raw["disgust"],
+            intensity=0.88, source_label=f"sync:{emo}",
+            posts=list(self.last_field.posts[:3]),
+        )
+        for bubble in self.bubbles:
+            bubble.pin_ttl = 0
+            bubble.ingest_field(field, self.tick, self.rng, self.log)
+        line = f"Все пузыри синхронизированы под «{config.EMOTION_RU[emo]}»"
+        self.story.add(self.tick, line, "sync")
+        return line
+
+    def _target_default(self) -> int:
+        return int(self.rng.integers(0, config.NUM_BUBBLES))
+
     def create_event(self, kind: str, bubble_id: Optional[int] = None) -> str:
         """Ручное вмешательство пользователя."""
         target = self.bubbles[bubble_id] if bubble_id is not None else self.bubbles[int(self.rng.integers(0, 7))]
@@ -1159,4 +1264,5 @@ class Multiverse:
         mv.last_pack = {
             int(k): EmotionField.from_dict(v) for k, v in data.get("last_pack", {}).items()
         }
+        mv.story = StoryReel()
         return mv

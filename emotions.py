@@ -38,6 +38,7 @@ class EmotionField:
     viral_memes: List[Dict] = field(default_factory=list)
     divine: bool = False
     divine_reason: str = ""
+    posts: List[dict] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, float]:
         return {
@@ -71,6 +72,7 @@ class EmotionField:
             "viral_memes": list(self.viral_memes),
             "divine": self.divine,
             "divine_reason": self.divine_reason,
+            "posts": list(self.posts),
         }
 
     @classmethod
@@ -87,6 +89,7 @@ class EmotionField:
             viral_memes=list(data.get("viral_memes", [])),
             divine=data.get("divine", False),
             divine_reason=data.get("divine_reason", ""),
+            posts=list(data.get("posts") or []),
         )
 
 
@@ -127,6 +130,7 @@ def average_fields(fields: List[EmotionField], label: str = "ensemble") -> Emoti
         viral_memes=memes[:3],
         divine=divine,
         divine_reason=reason,
+        posts=[p for f in fields for p in f.posts][:8],
     )
 
 
@@ -184,23 +188,23 @@ def apply_emotions_to_physics(
     # Отвращение: отталкивание + энтропия.
     disgust = e["disgust"] * intensity
 
-    physics.expansion = 0.55 * joy - 0.65 * fear
-    physics.g = g0 * (1.0 + 0.85 * fear + 0.20 * anger - 0.15 * joy)
-    physics.dark_energy = 0.22 * fear
-    physics.chaos = 0.55 * anger
-    physics.repulsion_field = 0.28 * disgust
+    physics.expansion = 0.85 * joy - 1.05 * fear
+    physics.g = g0 * (1.0 + 1.35 * fear + 0.35 * anger - 0.22 * joy)
+    physics.dark_energy = 0.42 * fear
+    physics.chaos = 0.95 * anger
+    physics.repulsion_field = 0.40 * disgust
     # Радость — небольшой паёк, страх и отвращение ускоряют голод.
     physics.energy_bias = (
         config.JOY_INCOME_SCALE * joy
         - config.FEAR_TAX_SCALE * fear
         - config.DISGUST_TAX_SCALE * disgust
     )
-    physics.c = config.BASE_C * (1.0 + 0.18 * joy - 0.10 * fear + 0.08 * surprise)
+    physics.c = config.BASE_C * (1.0 + 0.32 * joy - 0.22 * fear + 0.14 * surprise)
 
-    # Радиус меняется плавно, не скачком.
-    target_r = r0 * (1.0 + 0.28 * joy - 0.22 * fear)
+    # Радиус меняется заметно и быстрее.
+    target_r = r0 * (1.0 + 0.48 * joy - 0.42 * fear)
     target_r = max(config.MIN_RADIUS, min(config.MAX_RADIUS, target_r))
-    physics.radius += 0.18 * (target_r - physics.radius)
+    physics.radius += 0.32 * (target_r - physics.radius)
 
     # Энтропия: естественный рост + отвращение + гнев, радость чуть лечит.
     physics.entropy = max(
