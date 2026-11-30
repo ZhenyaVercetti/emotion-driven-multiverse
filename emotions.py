@@ -103,17 +103,17 @@ def average_fields(fields: List[EmotionField], label: str = "ensemble") -> Emoti
     reason = ""
     trending: List[str] = []
     memes: List[Dict] = []
-    for field in fields:
-        for name, value in field.as_dict().items():
+    for fld in fields:
+        for name, value in fld.as_dict().items():
             acc[name] += value
-        intensity += field.intensity
-        if field.divine:
+        intensity += fld.intensity
+        if fld.divine:
             divine = True
-            reason = field.divine_reason or reason
-        for tag in field.trending:
+            reason = fld.divine_reason or reason
+        for tag in fld.trending:
             if tag not in trending:
                 trending.append(tag)
-        for meme in field.viral_memes:
+        for meme in fld.viral_memes:
             if meme not in memes:
                 memes.append(meme)
     n = float(len(fields))
@@ -172,10 +172,9 @@ def apply_emotions_to_physics(
     e = field.as_dict()
     intensity = field.intensity
 
-    # Якоря вкуса пузыря.
+    # Якоря вкуса пузыря. Энтропия задаётся при создании пузыря (universe.py).
     g0 = config.BASE_G * flavor.get("g", 1.0)
     r0 = config.BASE_RADIUS * flavor.get("radius", 1.0)
-    s0 = config.BASE_ENTROPY * flavor.get("entropy", 1.0)
 
     # Радость: пространство растёт, энергия прибывает, агенты резвее.
     joy = e["joy"] * intensity

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-import config
 from emotions import EmotionField
 
 
