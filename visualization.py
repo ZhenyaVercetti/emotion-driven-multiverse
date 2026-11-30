@@ -17,8 +17,7 @@ if os.environ.get("EDM_HEADLESS", "0") == "1":
     matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
-from matplotlib.patches import Circle, FancyBboxPatch
-import numpy as np
+from matplotlib.patches import Circle
 
 import config
 from universe import Multiverse

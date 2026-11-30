@@ -105,7 +105,6 @@ def main(argv: list | None = None) -> int:
 
 def run_batch(mv: Multiverse, n: int, dash_every: int = 20) -> int:
     print(f"пакетный прогон {n} тиков со старта t={mv.tick}")
-    start = mv.tick
     for i in range(1, n + 1):
         mv.step()
         if i % dash_every == 0 or i == n:
